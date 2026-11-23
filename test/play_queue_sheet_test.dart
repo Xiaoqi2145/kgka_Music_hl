@@ -21,6 +21,8 @@ class _Player extends ChangeNotifier implements PlayerController {
 
   @override
   List<PersonalFmSelection> personalFmQueueEntries = const [];
+  @override
+  List<PersonalFmSelection> personalFmCandidates = const [];
   PersonalFmSelection? selected;
   Song? ordinarySelection;
 
@@ -36,8 +38,7 @@ class _Player extends ChangeNotifier implements PlayerController {
 
   @override
   void removePersonalFmSong(PersonalFmSelection selection) {
-    queue.remove(selection.track.song);
-    personalFmQueueEntries = personalFmQueueEntries
+    personalFmCandidates = personalFmCandidates
         .where((entry) => entry != selection)
         .toList();
     notifyListeners();
@@ -102,13 +103,15 @@ void main() {
     final api = MusicApi(ApiClient());
     final session = PersonalFmSession(api, ownerKey: 'test', launchId: 'test');
     final songs = [_song('A'), _song('B'), _song('C')];
-    final player = _Player([...songs], songs.first);
+    final player = _Player([songs.first], songs.first);
     PersonalFmSelection entry(Song song, PersonalFmTrackSource? source) =>
         (session: session, track: PersonalFmTrack(song: song), source: source);
     final current = entry(songs[0], null);
     final b = entry(songs[1], PersonalFmTrackSource.candidate);
     final c = entry(songs[2], PersonalFmTrackSource.candidate);
-    player.personalFmQueueEntries = [current, b, c];
+    final played = entry(_song('played'), PersonalFmTrackSource.history);
+    player.personalFmQueueEntries = [played, current];
+    player.personalFmCandidates = [b, c];
     addTearDown(player.dispose);
     addTearDown(session.dispose);
     addTearDown(api.close);
@@ -127,6 +130,13 @@ void main() {
     );
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
+    expect(find.text('红心电台'), findsOneWidget);
+    expect(find.text('为你推荐'), findsOneWidget);
+    expect(find.text('Song played'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('Song played')).dy,
+      lessThan(tester.getTopLeft(find.text('Song A')).dy),
+    );
     expect(
       find.ancestor(
         of: find.text('Song A'),
@@ -136,15 +146,25 @@ void main() {
     );
     final newSong = _song('D');
     final added = entry(newSong, PersonalFmTrackSource.candidate);
-    player.queue.add(newSong);
-    player.personalFmQueueEntries = [current, b, c, added];
+    player.personalFmCandidates = [b, c, added];
     player.notifyListeners();
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(find.text('Song D'), 70);
     expect(find.text('Song D'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(ValueKey(b)));
+    await tester.pumpAndSettle();
     await tester.drag(find.byKey(ValueKey(b)), const Offset(-380, 0));
     await tester.pumpAndSettle();
     expect(find.text('Song B'), findsNothing);
     expect(find.text('Song C'), findsOneWidget);
+    final playedTile = find.widgetWithText(ListTile, 'Song played');
+    await tester.ensureVisible(playedTile);
+    await tester.pumpAndSettle();
+    await tester.tap(playedTile.hitTestable());
+    await tester.pumpAndSettle();
+    expect(player.selected, played);
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Song C'));
     await tester.pumpAndSettle();
     expect(player.selected, c);

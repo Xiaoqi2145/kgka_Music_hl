@@ -7,6 +7,7 @@ import 'artwork.dart';
 
 const double _queueRowExtent = 68;
 const double _queueTileHeight = 64;
+const double _queueHeadingExtent = 36;
 
 int _currentQueueIndex(PlayerController player) {
   final currentHash = player.currentSong?.hash;
@@ -16,7 +17,11 @@ int _currentQueueIndex(PlayerController player) {
 }
 
 /// Opens the same queue surface from the player and the mini player.
-void showPlayQueueSheet(BuildContext context, PlayerController player) {
+void showPlayQueueSheet(
+  BuildContext context,
+  PlayerController player, {
+  bool fromRadio = false,
+}) {
   void removeFromQueue(
     BuildContext sheetContext,
     int index, {
@@ -70,7 +75,9 @@ void showPlayQueueSheet(BuildContext context, PlayerController player) {
             children: [
               Expanded(
                 child: Text(
-                  '播放列表  ${player.queue.length}',
+                  fromRadio || player.personalFmQueueEntries.isNotEmpty
+                      ? '红心电台'
+                      : '播放列表  ${player.queue.length}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: Theme.of(
@@ -98,6 +105,7 @@ void showPlayQueueSheet(BuildContext context, PlayerController player) {
       player: player,
       sheetContext: sheetContext,
       dismiss: dismiss,
+      fromRadio: fromRadio,
       onRemove: (index) =>
           removeFromQueue(sheetContext, index, dismiss: dismiss),
     );
@@ -174,6 +182,7 @@ class _PlayQueueListView extends StatefulWidget {
     required this.player,
     required this.sheetContext,
     required this.onRemove,
+    required this.fromRadio,
     this.dismiss,
   });
 
@@ -181,6 +190,7 @@ class _PlayQueueListView extends StatefulWidget {
   final BuildContext sheetContext;
   final VoidCallback? dismiss;
   final ValueChanged<int> onRemove;
+  final bool fromRadio;
 
   @override
   State<_PlayQueueListView> createState() => _PlayQueueListViewState();
@@ -188,14 +198,12 @@ class _PlayQueueListView extends StatefulWidget {
 
 class _PlayQueueListViewState extends State<_PlayQueueListView> {
   final _controller = ScrollController();
-  late final int _currentIndex;
   var _positioned = false;
   var _positionAttempts = 0;
 
   @override
   void initState() {
     super.initState();
-    _currentIndex = _currentQueueIndex(widget.player);
     WidgetsBinding.instance.addPostFrameCallback(_positionCurrentSong);
   }
 
@@ -209,16 +217,20 @@ class _PlayQueueListViewState extends State<_PlayQueueListView> {
     }
     _positioned = true;
 
-    final count = widget.player.queue.length;
-    if (count == 0) return;
     final maxOffset = _controller.position.maxScrollExtent;
     if (maxOffset <= 0) return;
     final viewport = _controller.position.viewportDimension;
-    final index = _currentIndex.clamp(0, count - 1);
-    final offset =
-        (6 + index * _queueRowExtent - (viewport - _queueRowExtent) / 2)
-            .clamp(0.0, maxOffset)
-            .toDouble();
+    final fmEntries = widget.player.personalFmQueueEntries;
+    final currentRowOffset = fmEntries.isNotEmpty
+        ? _queueHeadingExtent +
+              fmEntries.indexWhere((entry) => entry.source == null) *
+                  _queueRowExtent
+        : widget.fromRadio
+        ? 0.0
+        : _currentQueueIndex(widget.player) * _queueRowExtent;
+    final offset = (6 + currentRowOffset - (viewport - _queueRowExtent) / 2)
+        .clamp(0.0, maxOffset)
+        .toDouble();
     if (offset != _controller.offset) _controller.jumpTo(offset);
   }
 
@@ -235,12 +247,28 @@ class _PlayQueueListViewState extends State<_PlayQueueListView> {
       builder: (context, _) {
         final scheme = Theme.of(context).colorScheme;
         final player = widget.player;
-        if (player.queue.isEmpty) {
+        final fmEntries = player.personalFmQueueEntries;
+        final isFm = widget.fromRadio || fmEntries.isNotEmpty;
+        final candidates = isFm
+            ? player.personalFmCandidates.toList()
+            : const <PersonalFmSelection>[];
+        final rows = <({String? label, PersonalFmSelection? entry})>[
+          if (fmEntries.isNotEmpty) ...[
+            (label: '播放队列', entry: null),
+            for (final entry in fmEntries) (label: null, entry: entry),
+          ],
+          if (candidates.isNotEmpty) ...[
+            (label: '为你推荐', entry: null),
+            for (final entry in candidates) (label: null, entry: entry),
+          ],
+        ];
+        final songs = player.queue;
+        if (isFm ? rows.isEmpty : songs.isEmpty) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 36),
             child: Center(
               child: Text(
-                '播放队列为空',
+                isFm ? '暂无电台曲目' : '播放队列为空',
                 style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                   color: scheme.onSurfaceVariant,
                 ),
@@ -248,22 +276,44 @@ class _PlayQueueListViewState extends State<_PlayQueueListView> {
             ),
           );
         }
-        final fmEntries = player.personalFmQueueEntries;
-        final songs = player.queue;
         return ListView.builder(
           controller: _controller,
-          itemExtent: _queueRowExtent,
+          itemExtent: isFm ? null : _queueRowExtent,
+          itemExtentBuilder: isFm
+              ? (index, _) => index < rows.length
+                    ? rows[index].label == null
+                          ? _queueRowExtent
+                          : _queueHeadingExtent
+                    : null
+              : null,
           padding: const EdgeInsets.fromLTRB(8, 6, 8, 12),
-          itemCount: songs.length,
+          itemCount: isFm ? rows.length : songs.length,
           itemBuilder: (context, index) {
-            final song = songs[index];
-            final fm = fmEntries.elementAtOrNull(index);
+            final row = isFm ? rows[index] : null;
+            if (row?.label case final label?) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    label,
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                ),
+              );
+            }
+            final fm = row?.entry;
+            final song = fm?.track.song ?? songs[index];
             final active = fm == null
                 ? player.currentSong?.hash == song.hash
                 : fm.source == null;
-            final dismissible = fm == null ? songs.length > 1 : !active;
+            final dismissible = fm == null
+                ? songs.length > 1
+                : !active && fm.source != PersonalFmTrackSource.history;
             final sourceLabel = fm?.source == PersonalFmTrackSource.manual
                 ? '插播'
+                : fm?.source == PersonalFmTrackSource.history
+                ? '已播'
                 : fm?.source == PersonalFmTrackSource.restored
                 ? (fm!.track.isRecommendation ? '回听' : '回听插播')
                 : null;
@@ -292,24 +342,26 @@ class _PlayQueueListViewState extends State<_PlayQueueListView> {
                     vertical: 2,
                   ),
                   leading: SizedBox(
-                    width: 76,
+                    width: isFm ? 50 : 76,
                     child: Row(
                       children: [
-                        SizedBox(
-                          width: 20,
-                          child: Text(
-                            '${index + 1}',
-                            textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.labelMedium
-                                ?.copyWith(
-                                  color: active
-                                      ? scheme.primary
-                                      : scheme.onSurfaceVariant,
-                                  fontWeight: FontWeight.w800,
-                                ),
+                        if (!isFm) ...[
+                          SizedBox(
+                            width: 20,
+                            child: Text(
+                              '${index + 1}',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.labelMedium
+                                  ?.copyWith(
+                                    color: active
+                                        ? scheme.primary
+                                        : scheme.onSurfaceVariant,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 6),
+                          const SizedBox(width: 6),
+                        ],
                         Artwork(url: song.coverUrl, size: 50, borderRadius: 10),
                       ],
                     ),

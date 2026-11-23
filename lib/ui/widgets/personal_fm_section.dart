@@ -12,6 +12,7 @@ import '../../services/personal_fm_session.dart';
 import '../adaptive_layout.dart';
 import 'artwork.dart';
 import 'cached_artwork_image.dart';
+import 'play_queue_sheet.dart';
 import 'toast.dart';
 
 /// 红心电台卡片底色。与首页 Banner 同一套规则：未开背景图返回原色，
@@ -61,7 +62,7 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
   static const _wideCoverEdgePadding = 5.0;
   static const _wideCoverVerticalStep = 4.0;
 
-  PersonalFmSession? _session;
+  PersonalFmSession? get _session => widget.player.personalFmSession;
   bool _starting = false;
   bool _liking = false;
   String? _startError;
@@ -90,7 +91,6 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     widget.auth.addListener(_changed);
     // 卡片材质跟随「是否启用背景图」，主题变化时要重新取色。
     widget.theme?.addListener(_changed);
-    _observeSession();
   }
 
   @override
@@ -120,7 +120,6 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     widget.player.removeListener(_playerChanged);
     widget.auth.removeListener(_changed);
     widget.theme?.removeListener(_changed);
-    _session?.removeListener(_changed);
     super.dispose();
   }
 
@@ -129,29 +128,19 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
   }
 
   void _playerChanged() {
-    _observeSession();
     _changed();
-  }
-
-  /// 会话对象会在开播 / 退出 / 换账号时整体替换，监听必须跟着换。
-  void _observeSession() {
-    final next = widget.player.personalFmSession;
-    if (identical(next, _session)) return;
-    _session?.removeListener(_changed);
-    _session = next;
-    next?.addListener(_changed);
   }
 
   /// 进入页面时的唯一自动请求入口。
   ///
-  /// - 已有待播项：直接展示。
+  /// - 已有推荐：直接展示。
   /// - 有请求在途：复用同一次请求，只显示加载状态。
   /// - 失败后状态未变：沿用会话退避，不为了页面打开反复请求；用户点重试
   ///   才走 retry 重新请求。
   void _ensureRecommendations({bool retry = false}) {
     if (_preparingRecommendations) return;
     final player = widget.player;
-    if (!retry && player.upcomingPersonalFmEntries.isNotEmpty) return;
+    if (!retry && player.personalFmCandidates.isNotEmpty) return;
     _preparingRecommendations = true;
     _recommendError = null;
     if (mounted) setState(() {});
@@ -423,6 +412,7 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Flexible(
                         child: Text(
@@ -432,6 +422,8 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
                           ),
                         ),
                       ),
+                      if (current != null || items.isNotEmpty)
+                        _queueButton(context, compact: true),
                       if (_isLoadingUpcoming && items.isNotEmpty) ...[
                         const SizedBox(width: 8),
                         const SizedBox.square(
@@ -1303,9 +1295,6 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     final session = _session;
     final loading = _isLoadingUpcoming;
     final exhausted = session?.isExhausted == true;
-    // 列表含回听暂存与手动插播，候选计数只统计候选池；两者取大才是
-    // 「还剩几首」的真实值，避免出现「共 3 首」却列出 4 行。
-    final total = player.upcomingPersonalFmEntries.length;
     final error = _recommendError;
     final rows = [
       for (final entry in entries)
@@ -1331,15 +1320,7 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
                 ),
               ),
             ),
-            if (entries.isNotEmpty) ...[
-              const SizedBox(width: 8),
-              Text(
-                '共 $total 首',
-                style: theme.textTheme.labelSmall?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ],
+            if (hasCurrent || entries.isNotEmpty) _queueButton(context),
             if (loading && entries.isNotEmpty) ...[
               const SizedBox(width: 8),
               const SizedBox.square(
@@ -1420,6 +1401,23 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
           ),
         ],
       ],
+    );
+  }
+
+  Widget _queueButton(BuildContext context, {bool compact = false}) {
+    final player = widget.player;
+    final count = player.upcomingPersonalFmEntries.length;
+    return TextButton.icon(
+      style: compact
+          ? TextButton.styleFrom(
+              minimumSize: Size.zero,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            )
+          : null,
+      onPressed: () => showPlayQueueSheet(context, player, fromRadio: true),
+      icon: const Icon(Icons.queue_music_rounded, size: 18),
+      label: Text(count > 0 ? '共 $count 首' : '播放队列'),
     );
   }
 }

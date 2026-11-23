@@ -116,6 +116,7 @@ class _Handler implements MusicAudioHandler {
   final loads = <Song>[];
   final media = <Song>[];
   List<Song> publishedQueue = const [];
+  int queuePublishes = 0;
   int appends = 0;
 
   /// 每次武装追加的地址：本地缓存命中时应是文件路径而不是 http 地址。
@@ -275,10 +276,7 @@ class _Handler implements MusicAudioHandler {
   }
 
   @override
-  Future<void> armNextSource({
-    required Song song,
-    required String url,
-  }) async {
+  Future<void> armNextSource({required Song song, required String url}) async {
     appends++;
     appendedUrls.add(url);
     final sources = [
@@ -312,6 +310,7 @@ class _Handler implements MusicAudioHandler {
     Song? currentSong,
   }) async {
     publishedQueue = List.of(queueSongs);
+    queuePublishes++;
   }
 
   @override
@@ -496,6 +495,7 @@ class _CachedDownloadController extends DownloadController {
   void setArmedNextPath(String? path) {
     armedPath = path;
   }
+
   @override
   Future<bool> invalidateLocalSource(Song song, AudioQuality quality) async {
     invalidated.add(song.hash);
@@ -664,22 +664,25 @@ void main() {
     await drain();
   }
 
-  test('download page uses saved quality without changing default or requesting network', () async {
-    await setup();
-    await controller.setAudioQuality(AudioQuality.lossless);
-    final downloads = _SavedDownloadController(api);
-    controller.downloadController = downloads;
-    addTearDown(downloads.dispose);
-    api.requests.clear();
-    await controller.playDownloadedSong(b);
-    await drain();
-    expect(downloads.lookedUp, contains(AudioQuality.high));
-    expect(api.requests, isEmpty);
-    expect(controller.audioQuality, AudioQuality.lossless);
-    expect(controller.currentSong?.hash, b.hash);
-    expect(controller.queue, [b]);
-    expect(controller.errorMessage, isNull);
-  });
+  test(
+    'download page uses saved quality without changing default or requesting network',
+    () async {
+      await setup();
+      await controller.setAudioQuality(AudioQuality.lossless);
+      final downloads = _SavedDownloadController(api);
+      controller.downloadController = downloads;
+      addTearDown(downloads.dispose);
+      api.requests.clear();
+      await controller.playDownloadedSong(b);
+      await drain();
+      expect(downloads.lookedUp, contains(AudioQuality.high));
+      expect(api.requests, isEmpty);
+      expect(controller.audioQuality, AudioQuality.lossless);
+      expect(controller.currentSong?.hash, b.hash);
+      expect(controller.queue, [b]);
+      expect(controller.errorMessage, isNull);
+    },
+  );
 
   void tail() {
     handler.audioPlayer.emitNative(
@@ -1527,33 +1530,29 @@ void main() {
     },
   );
 
-  test(
-    'a stalled player is reported as a distinct phase',
-    () async {
-      await setup();
-      expect(controller.playbackPhase, PlaybackPhase.playing);
-      // Position stops advancing while the player still reports "playing".
-      // The first tick only establishes the baseline; the next one arms the
-      // watchdog, so the frozen value must be pushed twice before waiting.
-      final frozen = controller.position;
-      handler.audioPlayer.positions.add(frozen);
-      await drain();
-      handler.audioPlayer.positions.add(frozen);
-      await drain();
-      expect(controller.isStalled, isFalse);
-      await Future<void>.delayed(const Duration(seconds: 6));
-      handler.audioPlayer.positions.add(frozen);
-      await drain();
-      expect(controller.isStalled, isTrue);
-      expect(controller.playbackPhase, PlaybackPhase.stalled);
-      // Progress resumes: the stall flag clears on the next real advance.
-      handler.audioPlayer.positions.add(frozen + const Duration(seconds: 1));
-      await drain();
-      expect(controller.isStalled, isFalse);
-      expect(controller.playbackPhase, PlaybackPhase.playing);
-    },
-    timeout: const Timeout(Duration(seconds: 30)),
-  );
+  test('a stalled player is reported as a distinct phase', () async {
+    await setup();
+    expect(controller.playbackPhase, PlaybackPhase.playing);
+    // Position stops advancing while the player still reports "playing".
+    // The first tick only establishes the baseline; the next one arms the
+    // watchdog, so the frozen value must be pushed twice before waiting.
+    final frozen = controller.position;
+    handler.audioPlayer.positions.add(frozen);
+    await drain();
+    handler.audioPlayer.positions.add(frozen);
+    await drain();
+    expect(controller.isStalled, isFalse);
+    await Future<void>.delayed(const Duration(seconds: 6));
+    handler.audioPlayer.positions.add(frozen);
+    await drain();
+    expect(controller.isStalled, isTrue);
+    expect(controller.playbackPhase, PlaybackPhase.stalled);
+    // Progress resumes: the stall flag clears on the next real advance.
+    handler.audioPlayer.positions.add(frozen + const Duration(seconds: 1));
+    await drain();
+    expect(controller.isStalled, isFalse);
+    expect(controller.playbackPhase, PlaybackPhase.playing);
+  }, timeout: const Timeout(Duration(seconds: 30)));
 
   test('progress revision only advances with real position movement', () async {
     await setup();
@@ -1632,6 +1631,15 @@ void main() {
         await drain();
         expect(controller.currentSong?.id, 'fm$number');
       }
+      expect(controller.queue.map((song) => song.id), [
+        'fm1',
+        'fm2',
+        'fm3',
+        'fm4',
+        'fm5',
+        'fm6',
+      ]);
+      expect(controller.currentIndex, 5);
       expect(api.fmFetches, 2);
       expect(api.fmDepartures.map((item) => item.hash), [
         'fm1',
@@ -1659,6 +1667,7 @@ void main() {
       expect(controller.currentSong?.id, 'fm2');
       expect(controller.personalFmCurrentTrack?.song.id, 'fm2');
       expect(controller.upcomingPersonalFmSongs.first.id, 'fm3');
+      expect(controller.queue.map((song) => song.id), ['fm1', 'fm2']);
       expect(api.fmDepartures.single.hash, 'fm1');
       expect(api.fmDepartures.single.completed, isTrue);
     },
@@ -1682,11 +1691,11 @@ void main() {
     'switching inside the FM queue keeps FM and refills after the queue ends',
     () async {
       await setup();
-      api.fmBatches.addAll([fmBatch(1, 2), fmBatch(3, 1)]);
+      api.fmBatches.addAll([fmBatch(1, 2), fmBatch(3, 5)]);
       await controller.startPersonalFm(ownerKey: 'account');
-      final fmQueue = controller.personalFmQueueEntries;
+      final candidate = controller.personalFmCandidates.first;
 
-      await controller.playPersonalFmSong(fmQueue[1]);
+      await controller.playPersonalFmSong(candidate);
       await drain();
 
       expect(controller.currentSong?.id, 'fm2');
@@ -1716,7 +1725,11 @@ void main() {
       );
       expect(controller.personalFmCurrentTrack, same(original));
 
-      final staleSelection = controller.personalFmQueueEntries[2];
+      final staleSelection = controller.personalFmCandidates.elementAt(1);
+      expect(
+        controller.appendPersonalFmSong(staleSelection.track.song),
+        isTrue,
+      );
       final identicalPlaylist = List<Song>.of(controller.queue);
       await controller.playSong(identicalPlaylist[1], queue: identicalPlaylist);
       await controller.playPersonalFmSong(staleSelection);
@@ -1727,36 +1740,43 @@ void main() {
   );
 
   test(
-    'FM taps coalesce, use the latest target, and rotate the shared queue',
+    'FM taps coalesce, use the latest target, and keep unplayed candidates in order',
     () async {
       await setup();
       api.fmBatches.add(fmBatch(1, 5));
       await controller.startPersonalFm(ownerKey: 'account');
-      final pending = controller.personalFmQueueEntries;
+      final pending = controller.personalFmCandidates.toList();
       final gate = api.responses['fm2'] = Completer<PlayUrl>();
-      final first = controller.playPersonalFmSong(pending[1]);
-      final duplicate = controller.playPersonalFmSong(pending[1]);
+      final first = controller.playPersonalFmSong(pending[0]);
+      final duplicate = controller.playPersonalFmSong(pending[0]);
       await drain();
       expect(api.requests.where((hash) => hash == 'fm2'), hasLength(1));
 
-      await controller.playPersonalFmSong(pending[3]);
+      await controller.playPersonalFmSong(pending[2]);
       gate.complete(
         PlayUrl(url: 'https://example.invalid/stale.mp3', hash: 'fm2'),
       );
       await Future.wait([first, duplicate]);
       expect(controller.currentSong?.id, 'fm4');
-      expect(controller.queue.map((song) => song.id), [
-        'fm4',
-        'fm5',
-        'fm2',
-        'fm3',
-      ]);
+      expect(controller.queue.map((song) => song.id), ['fm1', 'fm4']);
       expect(controller.upcomingPersonalFmSongs.map((song) => song.id), [
-        'fm5',
         'fm2',
         'fm3',
+        'fm5',
       ]);
       expect(api.fmDepartures.single.hash, 'fm1');
+
+      await controller.next();
+      expect(controller.currentSong?.id, 'fm2');
+      complete();
+      await drain();
+      expect(controller.currentSong?.id, 'fm3');
+      expect(controller.queue.map((song) => song.id), [
+        'fm1',
+        'fm4',
+        'fm2',
+        'fm3',
+      ]);
     },
   );
 
@@ -1772,7 +1792,7 @@ void main() {
       final original = controller.currentSong;
       final originalSource = handler.audioPlayer.sequenceState.currentSource;
       final queue = controller.queue;
-      final candidate = controller.personalFmQueueEntries[1];
+      final candidate = controller.personalFmCandidates.first;
       api.failures.add('fm2');
       await controller.playPersonalFmSong(candidate);
       expect(
@@ -1796,7 +1816,7 @@ void main() {
   );
 
   test(
-    'feedback updates the media queue without disarming an unchanged FM next song',
+    'feedback extends the candidate pool without republishing or disarming FM next',
     () async {
       await setup();
       api.fmBatches.add(fmBatch(1, 5));
@@ -1806,21 +1826,20 @@ void main() {
       await controller.next();
       await arm();
       expect(sourceCount(), 2);
+      final publishes = handler.queuePublishes;
+      final queueRevision = controller.queueRevision;
       feedback.complete(fmBatch(6, 4));
       await drain();
       expect(sourceCount(), 2);
-      expect(handler.publishedQueue.map((song) => song.id), [
-        'fm2',
-        'fm3',
-        'fm4',
-        'fm5',
-        'fm6',
-        'fm7',
-        'fm8',
-        'fm9',
-      ]);
+      expect(handler.queuePublishes, publishes);
+      expect(controller.queueRevision, queueRevision);
+      expect(handler.publishedQueue.map((song) => song.id), ['fm2', 'fm3']);
+      expect(
+        controller.personalFmCandidates.map((entry) => entry.track.song.id),
+        ['fm3', 'fm4', 'fm5', 'fm6', 'fm7', 'fm8', 'fm9'],
+      );
 
-      final removed = controller.personalFmQueueEntries[1];
+      final removed = controller.personalFmCandidates.first;
       controller.removePersonalFmSong(removed);
       await drain();
       expect(sourceCount(), 1);
@@ -1838,9 +1857,10 @@ void main() {
     () async {
       await setup();
       api.fmBatches.add(fmBatch(1, 1));
-      await controller.startPersonalFm(ownerKey: 'account');
+      await controller.preparePersonalFm(ownerKey: 'account');
       final batch = Completer<PersonalFmBatch>();
       api.fmFetchResponse = batch.future;
+      await controller.startPersonalFm(ownerKey: 'account');
       final preparing = controller.preparePersonalFm(ownerKey: 'account');
       final advancing = controller.next();
       await drain();
@@ -1875,24 +1895,88 @@ void main() {
     },
   );
 
-  test('FM history preserves the insert identity when replayed', () async {
-    await setup();
-    api.fmBatches.add(fmBatch(1, 7));
-    await controller.startPersonalFm(ownerKey: 'account');
-    await controller.addToQueue(b);
-    final replaced = controller.personalFmQueueEntries[1];
-    await controller.addToQueue(c);
-    await controller.playPersonalFmSong(replaced);
-    expect(controller.currentSong?.id, 'fm1');
-    await controller.next();
-    expect(controller.currentSong, same(c));
-    await controller.next();
-    await controller.previous();
-    expect(controller.currentSong, same(c));
-    await controller.next();
-    await drain();
-    expect(api.fmDepartures.map((item) => item.hash), ['fm1', 'fm2']);
-  });
+  test(
+    'FM inserts play in order and keep their identity when replayed',
+    () async {
+      await setup();
+      api.fmBatches.add(fmBatch(1, 7));
+      await controller.startPersonalFm(ownerKey: 'account');
+      await controller.addToQueue(b);
+      expect(controller.appendPersonalFmSong(d), isTrue);
+      await controller.addToQueue(c);
+      expect(controller.queue, [controller.currentSong, c, b, d]);
+      await controller.next();
+      expect(controller.currentSong, same(c));
+      await controller.next();
+      expect(controller.currentSong, same(b));
+      await controller.next();
+      expect(controller.currentSong, same(d));
+      await controller.next();
+      final history = controller.personalFmQueueEntries[1];
+      expect(history.track.song, same(c));
+      await controller.playPersonalFmSong(history);
+      expect(controller.currentSong, same(c));
+      final startedQueue = controller.queue.toList();
+      expect(startedQueue.map((song) => song.id), [
+        'fm1',
+        c.id,
+        b.id,
+        d.id,
+        'fm2',
+      ]);
+      expect(controller.currentIndex, 1);
+      await controller.next();
+      expect(controller.currentSong, same(b));
+      expect(controller.queue, startedQueue);
+      expect(controller.currentIndex, 2);
+      await controller.next();
+      expect(controller.currentSong, same(d));
+      await controller.next();
+      await drain();
+      expect(api.fmDepartures.map((item) => item.hash), ['fm1', 'fm2']);
+    },
+  );
+
+  test(
+    'FM insert queue enforces its capacity and repositions existing entries',
+    () async {
+      await setup();
+      api.fmBatches.add(fmBatch(1, 8));
+      await controller.startPersonalFm(ownerKey: 'account');
+      final manual = fmBatch(20, 6).tracks.map((track) => track.song).toList();
+      for (final item in manual.take(5)) {
+        expect(controller.appendPersonalFmSong(item), isTrue);
+      }
+      final fullQueue = controller.queue;
+      expect(controller.appendPersonalFmSong(manual.last), isFalse);
+      expect(await controller.addToQueue(manual.last), isFalse);
+      expect(controller.queue, same(fullQueue));
+      final existing = controller.personalFmQueueEntries.last;
+      expect(await controller.addToQueue(existing.track.song), isTrue);
+      expect(controller.personalFmQueueEntries[1], existing);
+      expect(controller.queue.skip(1), [manual[4], ...manual.take(4)]);
+      expect(handler.publishedQueue, [controller.currentSong, manual[4]]);
+    },
+  );
+
+  test(
+    'removing FM candidates refills only while playback is active',
+    () async {
+      await setup();
+      api.fmBatches.addAll([fmBatch(1, 5), fmBatch(6, 5)]);
+      await controller.startPersonalFm(ownerKey: 'account');
+      await handler.pause();
+      controller.removePersonalFmSong(controller.personalFmCandidates.last);
+      await drain();
+      expect(api.fmFetches, 1);
+      unawaited(handler.play());
+      controller.removePersonalFmSong(controller.personalFmCandidates.last);
+      await drain();
+      expect(api.fmFetches, 2);
+      expect(api.fmDepartures, isEmpty);
+      expect(controller.personalFmCandidates.length, 7);
+    },
+  );
 
   test(
     'FM account switch drops pending feedback and late recommendations',
@@ -2098,7 +2182,11 @@ void main() {
       await drain();
       expect(controller.currentSong, b, reason: '损坏的本地候选必须回退到网络');
       expect(downloads.invalidated, contains('B'), reason: '损坏的本地音源应被作废');
-      expect(api.requests.where((s) => s == 'B'), isNotEmpty, reason: '应回退到网络解析');
+      expect(
+        api.requests.where((s) => s == 'B'),
+        isNotEmpty,
+        reason: '应回退到网络解析',
+      );
       expect(controller.errorMessage, isNull);
     },
   );
@@ -2129,31 +2217,30 @@ void main() {
         isNotEmpty,
         reason: '必须回退到网络解析',
       );
-      expect(
-        controller.currentSong,
-        b,
-        reason: '不得永久卡死：撤销武装后仍应续播到下一曲',
-      );
+      expect(controller.currentSong, b, reason: '不得永久卡死：撤销武装后仍应续播到下一曲');
       expect(sourceCount(), 1, reason: '不得残留第二子源');
     },
   );
 
-  test('an armed local candidate is protected from LRU during the arm window', () async {
-    await setup();
-    final downloads = _CachedDownloadController(api, {'B'});
-    controller.downloadController = downloads;
-    await controller.setVolumeNormalizationEnabled(false);
-    await arm();
-    expect(sourceCount(), 2);
-    // 武装即保护：当前曲来自网络（_activePlayCachePath 为 null），
-    // 若不为已武装的 B 单独登记，它在 A 的 t=30s 缓存写入触发的 LRU
-    // 清理中会被当作普通条目淘汰 —— 过界时文件已不存在。
-    expect(
-      downloads.protectedPaths,
-      contains('/tmp/B.flac'),
-      reason: '武装窗口内必须保护下一曲的本地文件',
-    );
-  });
+  test(
+    'an armed local candidate is protected from LRU during the arm window',
+    () async {
+      await setup();
+      final downloads = _CachedDownloadController(api, {'B'});
+      controller.downloadController = downloads;
+      await controller.setVolumeNormalizationEnabled(false);
+      await arm();
+      expect(sourceCount(), 2);
+      // 武装即保护：当前曲来自网络（_activePlayCachePath 为 null），
+      // 若不为已武装的 B 单独登记，它在 A 的 t=30s 缓存写入触发的 LRU
+      // 清理中会被当作普通条目淘汰 —— 过界时文件已不存在。
+      expect(
+        downloads.protectedPaths,
+        contains('/tmp/B.flac'),
+        reason: '武装窗口内必须保护下一曲的本地文件',
+      );
+    },
+  );
 
   test(
     'a vanished cache entry still commits as local, never as a network URL',
@@ -2192,37 +2279,28 @@ void main() {
     },
   );
 
-  test(
-    'repeated errors on the same song do not loop the recovery',
-    () async {
-      await setup();
-      final downloads = _CachedDownloadController(api, {'B'});
-      controller.downloadController = downloads;
-      await controller.setVolumeNormalizationEnabled(false);
-      handler.failLocalLoads = true;
-      await arm();
-      // 第一次错误：恢复（作废本地 → 网络重载）。
+  test('repeated errors on the same song do not loop the recovery', () async {
+    await setup();
+    final downloads = _CachedDownloadController(api, {'B'});
+    controller.downloadController = downloads;
+    await controller.setVolumeNormalizationEnabled(false);
+    handler.failLocalLoads = true;
+    await arm();
+    // 第一次错误：恢复（作废本地 → 网络重载）。
+    handler.audioPlayer.emitNative(ProcessingState.idle);
+    handler.audioPlayer.playing = false;
+    handler.audioPlayer.errors.add(PlayerException(2, 'prepare failed', 1));
+    await drain();
+    final afterFirst = handler.replacements;
+    expect(downloads.invalidated, contains('B'));
+    // 同一首歌再次报错：不得再触发一次恢复，否则「重载→失败→重载」死循环。
+    for (var i = 0; i < 3; i++) {
       handler.audioPlayer.emitNative(ProcessingState.idle);
-      handler.audioPlayer.playing = false;
-      handler.audioPlayer.errors.add(PlayerException(2, 'prepare failed', 1));
+      handler.audioPlayer.errors.add(PlayerException(2, 'still failing', 0));
       await drain();
-      final afterFirst = handler.replacements;
-      expect(downloads.invalidated, contains('B'));
-      // 同一首歌再次报错：不得再触发一次恢复，否则「重载→失败→重载」死循环。
-      for (var i = 0; i < 3; i++) {
-        handler.audioPlayer.emitNative(ProcessingState.idle);
-        handler.audioPlayer.errors.add(
-          PlayerException(2, 'still failing', 0),
-        );
-        await drain();
-      }
-      expect(
-        handler.replacements,
-        afterFirst,
-        reason: '同一首歌不得反复自动恢复（防止重载死循环）',
-      );
-    },
-  );
+    }
+    expect(handler.replacements, afterFirst, reason: '同一首歌不得反复自动恢复（防止重载死循环）');
+  });
 
   test('a local-source song is armed from its own path', () async {
     await setup();
@@ -2238,38 +2316,37 @@ void main() {
     await drain();
     final requestsBeforeArm = api.requests.length;
     await arm();
-    expect(
-      api.requests.length,
-      requestsBeforeArm,
-      reason: '本地音乐不得请求网络地址',
-    );
+    expect(api.requests.length, requestsBeforeArm, reason: '本地音乐不得请求网络地址');
     expect(sourceCount(), 2, reason: '本地音乐同样必须武装');
     expect(handler.appendedUrls.single, '/music/x.flac');
   });
 
-  test('a native boundary commits once and returns to a single source', () async {
-    await setup();
-    await arm();
-    expect(sourceCount(), 2);
-    handler.emitNativeBoundary();
-    await drain();
-    expect(controller.currentSong, b, reason: '过界应提交下一曲');
-    expect(sourceCount(), 1, reason: '提交后必须回到单子源');
-    expect(handler.loads, [song], reason: '原生交接不应重新 setAudioSources');
-    expect(controller.autoAdvanceCommits, 1);
-    // 幂等：同一次过渡重复投递不得再次提交。此时已是单子源，
-    // 重新投递同一事件必须被忽略（不得把当前曲再提交一次或误删音源）。
-    handler.boundaries.add(
-      PositionDiscontinuity(
-        PositionDiscontinuityReason.autoAdvance,
-        handler.audioPlayer.playbackEvent,
-        handler.audioPlayer.playbackEvent,
-      ),
-    );
-    await drain();
-    expect(sourceCount(), 1);
-    expect(controller.currentSong, b);
-  });
+  test(
+    'a native boundary commits once and returns to a single source',
+    () async {
+      await setup();
+      await arm();
+      expect(sourceCount(), 2);
+      handler.emitNativeBoundary();
+      await drain();
+      expect(controller.currentSong, b, reason: '过界应提交下一曲');
+      expect(sourceCount(), 1, reason: '提交后必须回到单子源');
+      expect(handler.loads, [song], reason: '原生交接不应重新 setAudioSources');
+      expect(controller.autoAdvanceCommits, 1);
+      // 幂等：同一次过渡重复投递不得再次提交。此时已是单子源，
+      // 重新投递同一事件必须被忽略（不得把当前曲再提交一次或误删音源）。
+      handler.boundaries.add(
+        PositionDiscontinuity(
+          PositionDiscontinuityReason.autoAdvance,
+          handler.audioPlayer.playbackEvent,
+          handler.audioPlayer.playbackEvent,
+        ),
+      );
+      await drain();
+      expect(sourceCount(), 1);
+      expect(controller.currentSong, b);
+    },
+  );
 
   test(
     'the boundary event arrives before sequenceState updates the index',
@@ -2353,34 +2430,33 @@ void main() {
     expect(sourceCount(), 2, reason: '回到窗口内应重新武装');
   });
 
-  test('a manual next drops the armed source instead of stacking a third', () async {
-    await setup();
-    await arm();
-    expect(sourceCount(), 2);
-    final removalsBefore = handler.removals;
-    // 只在**替换发生前**断言才有判别力：setAudioSources([单个]) 本身就会把
-    // 列表覆盖成 1 个，事后看 sourceCount 无论如何都是 1（旧断言因此是空的）。
-    // 用 loadGate 卡住原生加载，观察替换前是否已显式撤销。
-    handler.loadGate = Completer<void>();
-    final pending = controller.next();
-    await drain();
-    expect(
-      handler.removals,
-      greaterThan(removalsBefore),
-      reason: '替换发生前必须显式撤销已武装的第二子源',
-    );
-    expect(
-      sourceCount(),
-      1,
-      reason: '撤销后到替换前，原生应已回到单子源',
-    );
-    handler.loadGate!.complete();
-    handler.loadGate = null;
-    await pending;
-    await drain();
-    expect(sourceCount(), 1, reason: '手动切歌不得残留子源');
-    expect(controller.currentSong, b);
-  });
+  test(
+    'a manual next drops the armed source instead of stacking a third',
+    () async {
+      await setup();
+      await arm();
+      expect(sourceCount(), 2);
+      final removalsBefore = handler.removals;
+      // 只在**替换发生前**断言才有判别力：setAudioSources([单个]) 本身就会把
+      // 列表覆盖成 1 个，事后看 sourceCount 无论如何都是 1（旧断言因此是空的）。
+      // 用 loadGate 卡住原生加载，观察替换前是否已显式撤销。
+      handler.loadGate = Completer<void>();
+      final pending = controller.next();
+      await drain();
+      expect(
+        handler.removals,
+        greaterThan(removalsBefore),
+        reason: '替换发生前必须显式撤销已武装的第二子源',
+      );
+      expect(sourceCount(), 1, reason: '撤销后到替换前，原生应已回到单子源');
+      handler.loadGate!.complete();
+      handler.loadGate = null;
+      await pending;
+      await drain();
+      expect(sourceCount(), 1, reason: '手动切歌不得残留子源');
+      expect(controller.currentSong, b);
+    },
+  );
 
   test('a queue replacement drops the armed source', () async {
     await setup();
@@ -2405,15 +2481,18 @@ void main() {
     expect(controller.position, greaterThan(before));
   });
 
-  test('completion at index 0 while armed falls back instead of stalling', () async {
-    await setup();
-    await arm();
-    expect(sourceCount(), 2);
-    // 原生没有过界却报播完（平台不支持自动过渡 / 子源加载失败）。
-    // 若不撤销武装并回落，会永久停在两子源：不提交，也不再续播。
-    complete();
-    await drain();
-    expect(sourceCount(), 1, reason: '必须撤销武装并回落');
-    expect(controller.currentSong, b, reason: '回落后仍应自动续播');
-  });
+  test(
+    'completion at index 0 while armed falls back instead of stalling',
+    () async {
+      await setup();
+      await arm();
+      expect(sourceCount(), 2);
+      // 原生没有过界却报播完（平台不支持自动过渡 / 子源加载失败）。
+      // 若不撤销武装并回落，会永久停在两子源：不提交，也不再续播。
+      complete();
+      await drain();
+      expect(sourceCount(), 1, reason: '必须撤销武装并回落');
+      expect(controller.currentSong, b, reason: '回落后仍应自动续播');
+    },
+  );
 }

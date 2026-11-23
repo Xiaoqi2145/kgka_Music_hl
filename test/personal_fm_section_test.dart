@@ -76,6 +76,18 @@ class _RadioPlayer extends FakePlayer {
   Iterable<Song> get upcomingPersonalFmSongs => songs.skip(index + 1);
 
   @override
+  List<PersonalFmSelection> get personalFmQueueEntries => [
+    ?personalFmCurrentSelection,
+  ];
+
+  @override
+  Iterable<PersonalFmSelection> get personalFmCandidates =>
+      upcomingPersonalFmEntries.map((item) => item.selection!);
+
+  @override
+  Iterable<PersonalFmSelection> get personalFmHistory => const [];
+
+  @override
   Iterable<PersonalFmUpcomingItem> get upcomingPersonalFmEntries sync* {
     if (!hasRecommendations) return;
     final rest = songs.skip(index + 1).toList();

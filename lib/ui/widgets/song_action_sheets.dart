@@ -302,14 +302,58 @@ Future<void> addSongToQueueWithFeedback({
   required BuildContext context,
   required PlayerController player,
   required Song song,
+  bool append = false,
 }) async {
   try {
-    final added = await player.addToQueue(song);
-    Toast.show(added ? '已设为下一首播放' : '当前歌曲已在播放中');
+    final current = player.currentSong;
+    final added = append
+        ? player.appendPersonalFmSong(song)
+        : await player.addToQueue(song);
+    if (added) {
+      Toast.show(append ? '已添加到待播' : '已设为下一首播放');
+    } else if (current != null &&
+        (current.hash.isNotEmpty
+            ? current.hash == song.hash
+            : current.id == song.id)) {
+      Toast.show('当前歌曲已在播放中');
+    } else if (player.isPersonalFmActive) {
+      Toast.show('电台插播最多 ${PlayerController.maxPersonalFmInserts} 首');
+    } else if (append) {
+      Toast.show('红心电台已结束');
+    } else {
+      Toast.show('当前歌曲已在播放中');
+    }
   } catch (error) {
     Toast.error('添加失败：$error');
   }
 }
+
+List<SongSheetAction> songQueueActions({
+  required BuildContext context,
+  required PlayerController player,
+  required Song song,
+}) => [
+  SongSheetAction(
+    icon: Icons.queue_music_rounded,
+    title: '下一首播放',
+    onTap: () => addSongToQueueWithFeedback(
+      context: context,
+      player: player,
+      song: song,
+    ),
+  ),
+  if (player.isPersonalFmActive)
+    SongSheetAction(
+      icon: Icons.playlist_add_rounded,
+      title: '添加到待播',
+      onTap: () => addSongToQueueWithFeedback(
+        context: context,
+        player: player,
+        song: song,
+        append: true,
+      ),
+    ),
+];
 
 class _SongActionTile extends StatelessWidget {
   const _SongActionTile({required this.action});

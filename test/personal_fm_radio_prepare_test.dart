@@ -136,7 +136,7 @@ void main() {
   });
 
   group('点选候选后的待播顺序', () {
-    test('被选歌曲之后的候选排在前面，原本在前的移到末尾', () async {
+    test('点选第三首后，其余候选保留原顺序', () async {
       final api = _FakeApi()..nextBatch = _batch(['1', '2', '3', '4', '5']);
       final session = PersonalFmSession(api, ownerKey: 'u', launchId: 'l');
       addTearDown(session.dispose);
@@ -149,10 +149,10 @@ void main() {
       session.commit(third, PersonalFmTrackSource.candidate);
 
       expect(session.current!.song.id, '3');
-      expect(session.upcoming.map((t) => t.song.id), ['4', '5', '1', '2']);
+      expect(session.upcoming.map((t) => t.song.id), ['1', '2', '4', '5']);
     });
 
-    test('点选靠后的候选不会回跳到未播候选', () async {
+    test('点选最后一首后，从首个未播候选继续', () async {
       final api = _FakeApi()..nextBatch = _batch(['1', '2', '3', '4', '5']);
       final session = PersonalFmSession(api, ownerKey: 'u', launchId: 'l');
       addTearDown(session.dispose);

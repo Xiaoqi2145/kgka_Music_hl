@@ -339,14 +339,10 @@ class _HistorySongRow extends StatelessWidget {
                       context: context,
                       song: song,
                       actions: [
-                        SongSheetAction(
-                          icon: Icons.queue_music_rounded,
-                          title: '下一首播放',
-                          onTap: () => addSongToQueueWithFeedback(
-                            context: context,
-                            player: player,
-                            song: song,
-                          ),
+                        ...songQueueActions(
+                          context: context,
+                          player: player,
+                          song: song,
                         ),
                         SongSheetAction(
                           icon: Icons.playlist_add_rounded,

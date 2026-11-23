@@ -163,7 +163,7 @@ void main() {
   });
 
   group('PersonalFmSession 单飞与失败', () {
-    test('直接点选任意前进项只消费该曲，推荐点播保留回听路径', () async {
+    test('点选前进项移动回听位置，点选推荐将新曲追加到已播末尾', () async {
       final api = _FakeApi()
         ..nextBatch = _batch(['1', '2', '3', '4', '5', '6']);
       final session = PersonalFmSession(api, ownerKey: 'u', launchId: 'l');
@@ -177,12 +177,8 @@ void main() {
       }
       final third = session.upcoming.elementAt(1);
       session.commit(third, PersonalFmTrackSource.restored);
-      expect(session.upcoming.map((track) => track.song.id), [
-        '2',
-        '4',
-        '5',
-        '6',
-      ]);
+      expect(session.previousTracks.map((track) => track.song.id), ['1', '2']);
+      expect(session.upcoming.map((track) => track.song.id), ['4', '5', '6']);
       session.commit(session.upcoming.last, PersonalFmTrackSource.candidate);
       expect(session.upcoming.map((track) => track.song.id), ['5']);
       final back = <String>[];
@@ -192,7 +188,7 @@ void main() {
         session.commit(previous, PersonalFmTrackSource.history);
         previous = session.peekPrevious();
       }
-      expect(back, ['3', '2', '4', '1']);
+      expect(back, ['4', '3', '2', '1']);
     });
 
     test('并发补池共享同一次请求', () async {
@@ -246,13 +242,13 @@ void main() {
       session.commit(first, PersonalFmTrackSource.candidate);
       session.commit(session.peekNext()!, PersonalFmTrackSource.candidate);
 
-      await session.reportDeparture(
+      final feedback = session.reportDeparture(
         first,
         action: PersonalFmAction.play,
         playtimeSeconds: 42,
         isOverplay: true,
-        canRefill: () => true,
       );
+      await Future.wait([feedback, session.replenishWhilePlaying(() => true)]);
 
       expect(api.fetchCount, 1);
       expect(session.upcoming.map((track) => track.song.id), [

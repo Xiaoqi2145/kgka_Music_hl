@@ -133,16 +133,24 @@ class PersonalFmSession extends ChangeNotifier {
 
   bool get isLoadingRecommendations => _refill != null || _feedback != null;
 
+  Iterable<PersonalFmTrack> get candidates =>
+      _candidates.where((track) => !_isExcluded(track));
+
+  Iterable<PersonalFmTrack> get previousTracks sync* {
+    yield* _back;
+  }
+
+  Iterable<PersonalFmTrack> get forwardTracks => _forward.reversed;
+
   /// 按实际播放顺序列出待播来源：先是回听暂存的前进栈，再是候选池。
   ///
   /// 回听项与候选项在界面上要分开表达（「回听」标记、数量边界），所以这里
   /// 一并给出区分它们的 [PersonalFmUpcomingEntry]，而不是只给歌曲。
   Iterable<PersonalFmUpcomingEntry> get upcomingEntries sync* {
-    for (final track in _forward.reversed) {
+    for (final track in forwardTracks) {
       yield PersonalFmUpcomingEntry(track: track, isFromHistory: true);
     }
-    for (final track in _candidates) {
-      if (_isExcluded(track)) continue;
+    for (final track in candidates) {
       yield PersonalFmUpcomingEntry(track: track, isFromHistory: false);
     }
   }
@@ -236,42 +244,47 @@ class PersonalFmSession extends ChangeNotifier {
     final outgoing = _current;
     switch (source) {
       case PersonalFmTrackSource.candidate:
-        for (final forward in _forward) {
-          _pushBack(forward);
-        }
-        _forward.clear();
         if (outgoing != null &&
             !identical(outgoing, track) &&
             !_disliked.contains(outgoing.dedupeKey)) {
-          _pushBack(outgoing);
+          _back.add(outgoing);
         }
-        _adoptCandidate(track);
+        _back.addAll(forwardTracks);
+        _forward.clear();
+        _candidates.remove(track);
         _remember(track);
       case PersonalFmTrackSource.history:
-        if (_back.isNotEmpty && identical(_back.last, track)) {
-          _back.removeLast();
-        }
+        final index = _back.indexOf(track);
+        if (index < 0) return;
         if (outgoing != null &&
             !identical(outgoing, track) &&
             !_disliked.contains(outgoing.dedupeKey)) {
           _forward.add(outgoing);
         }
+        _forward.addAll(_back.skip(index + 1).toList().reversed);
+        _back.removeRange(index, _back.length);
       case PersonalFmTrackSource.restored:
-        _forward.remove(track);
+        final index = _forward.indexOf(track);
+        if (index < 0) return;
         if (outgoing != null &&
             !identical(outgoing, track) &&
             !_disliked.contains(outgoing.dedupeKey)) {
-          _pushBack(outgoing);
+          _back.add(outgoing);
         }
+        _back.addAll(_forward.skip(index + 1).toList().reversed);
+        _forward.removeRange(index, _forward.length);
       case PersonalFmTrackSource.manual:
         if (outgoing != null && !_disliked.contains(outgoing.dedupeKey)) {
-          _pushBack(outgoing);
+          _back.add(outgoing);
         }
         final key = track.dedupeKey;
         _candidates.removeWhere((candidate) => candidate.dedupeKey == key);
         _forward.removeWhere((candidate) => candidate.dedupeKey == key);
     }
     _current = track;
+    // 回听时保留当前曲及其之后的已播曲，只裁剪较早的历史。
+    final excess = _back.length + _forward.length - maxHistory;
+    if (excess > 0) _back.removeRange(0, excess.clamp(0, _back.length));
     // 任何一次有效切歌都解除补池退避：下一位听众（或同一用户下一首）值得
     // 重新尝试，而不是被上一次失败永久卡住。
     _blockedEpoch = -1;
@@ -283,7 +296,7 @@ class PersonalFmSession extends ChangeNotifier {
         PersonalFmTrackSource.candidate =>
           _candidates.contains(track) && !_isExcluded(track),
         PersonalFmTrackSource.restored => _forward.contains(track),
-        PersonalFmTrackSource.history => identical(peekPrevious(), track),
+        PersonalFmTrackSource.history => _back.contains(track),
         PersonalFmTrackSource.manual => false,
       };
 
@@ -320,7 +333,6 @@ class PersonalFmSession extends ChangeNotifier {
     required PersonalFmAction action,
     required int playtimeSeconds,
     required bool isOverplay,
-    bool Function()? canRefill,
     bool finalDeparture = false,
   }) {
     if (!_canRequest || !_active) return Future<void>.value();
@@ -346,16 +358,6 @@ class PersonalFmSession extends ChangeNotifier {
             remaining: remaining,
             acceptResponse: () => !finalDeparture && belongsToSession(),
           );
-          if (!finalDeparture &&
-              identical(_feedback, request) &&
-              belongsToSession() &&
-              _active &&
-              canRefill?.call() == true &&
-              pendingCount < refillThreshold &&
-              hasCandidates &&
-              _blockedEpoch != _refillEpoch) {
-            await _refillCandidates();
-          }
         }).whenComplete(() {
           if (identical(_feedback, request)) {
             _feedback = null;
@@ -431,20 +433,40 @@ class PersonalFmSession extends ChangeNotifier {
   /// 电台页进入且候选为空时用它准备歌曲；是否补池仍由 [refillThreshold]
   /// 等低水位策略决定，页面不会为了打开而反复请求。上次失败且状态未变时
   /// 沿用退避直接返回 false，用户点重试才走 [retry]。
-  Future<bool> ensureRecommendations({String reason = 'continuation'}) async {
+  Future<bool> ensureRecommendations({String reason = 'continuation'}) =>
+      _ensureCandidates(minimum: 1, reason: reason);
+
+  /// 播放事件在低水位时优先等待在途反馈，再决定是否单独补池。
+  Future<void> replenishWhilePlaying(bool Function() canRefill) async {
+    await _ensureCandidates(
+      minimum: refillThreshold,
+      reason: 'low_watermark',
+      canRefill: canRefill,
+    );
+  }
+
+  Future<bool> _ensureCandidates({
+    required int minimum,
+    required String reason,
+    bool Function()? canRefill,
+  }) async {
     final lifecycle = _lifecycle;
+    bool needsRefill() =>
+        _canRequest &&
+        _lifecycle == lifecycle &&
+        (canRefill?.call() ?? true) &&
+        pendingCount < minimum;
+
     for (
       var feedback = _feedback;
-      feedback != null && !hasCandidates && _canRequest;
+      feedback != null && needsRefill();
       feedback = _feedback
     ) {
       await feedback;
-      if (_lifecycle != lifecycle) return false;
     }
-    if (!_canRequest) return false;
-    if (hasCandidates) return true;
-    if (_blockedEpoch == _refillEpoch) return false;
-    await _refillCandidates(reason: reason);
+    if (needsRefill() && _blockedEpoch != _refillEpoch) {
+      await _refillCandidates(reason: reason);
+    }
     return _canRequest && _lifecycle == lifecycle && hasCandidates;
   }
 
@@ -518,8 +540,9 @@ class PersonalFmSession extends ChangeNotifier {
         _notify();
         return false;
       }
+      final countBeforeMerge = pendingCount;
       _merge(batch.tracks);
-      if (!hasCandidates) _blockedEpoch = epoch;
+      if (pendingCount == countBeforeMerge) _blockedEpoch = epoch;
       _lastError = null;
       _notify();
       return true;
@@ -556,37 +579,11 @@ class PersonalFmSession extends ChangeNotifier {
     };
     for (final track in incoming) {
       if (_candidates.length >= maxCandidates) break;
+      if (track.song.hash.isEmpty) continue;
       final key = track.dedupeKey;
       if (known.contains(key)) continue;
       known.add(key);
       _candidates.add(track);
-    }
-  }
-
-  /// 点选候选后的待播顺序：被选歌曲之后的候选排在它后面，原本位于它
-  /// 前面的未播放候选移到队列末尾。
-  ///
-  /// 这样点选靠后的歌不会立刻跳回列表更前面的歌，也不会悄悄丢掉还没播的
-  /// 推荐。只调整顺序，不消耗任何候选。
-  void _adoptCandidate(PersonalFmTrack track) {
-    final key = track.dedupeKey;
-    final index = _candidates.indexWhere((item) => item.dedupeKey == key);
-    if (index < 0) {
-      // 不在候选池里（例如由「插播」路径进来的同一首歌）：保持原状。
-      return;
-    }
-    final later = _candidates.sublist(index + 1);
-    final earlier = _candidates.sublist(0, index);
-    _candidates
-      ..clear()
-      ..addAll(later)
-      ..addAll(earlier);
-  }
-
-  void _pushBack(PersonalFmTrack track) {
-    _back.add(track);
-    if (_back.length > maxHistory) {
-      _back.removeRange(0, _back.length - maxHistory);
     }
   }
 

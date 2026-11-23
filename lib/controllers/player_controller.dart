@@ -347,6 +347,7 @@ class PlayerController extends ChangeNotifier {
       _syncDesktopPlayState();
       if (!wasPlaying && isPlaying && currentEntryId != null) {
         _traceTransition('play_confirmed');
+        _replenishPersonalFm();
       }
       notifyListeners();
     });
@@ -404,9 +405,10 @@ class PlayerController extends ChangeNotifier {
   /// 已登记的「不喜欢」：离曲时用 `garbage` 代替该次 `play`。
   bool _fmDislikedCurrent = false;
 
-  /// 「添加到播放队列」在 FM 期间进站的那一首；播完回到 FM。
-  PersonalFmTrack? _fmManualNext;
+  static const int maxPersonalFmInserts = 5;
+  final List<PersonalFmTrack> _fmInserts = [];
   List<PersonalFmSelection> _fmQueueEntries = const [];
+  PersonalFmSelection? _fmMediaNext;
   PersonalFmSelection? _fmSelectionLoading;
   Future<void>? _fmSelectionLoad;
   int? _fmSelectionSerial;
@@ -1213,6 +1215,7 @@ class PlayerController extends ChangeNotifier {
             notifyListeners();
           }),
         );
+        if (fm != null) _replenishPersonalFm();
       }
       unawaited(_applyVolumeNormalization(reason: 'transition'));
       final networkUrl = committed.networkUrl;
@@ -1291,13 +1294,14 @@ class PlayerController extends ChangeNotifier {
     _setPositionBase(start, playing: false);
     _resetProgressWatch();
     _audioHandler.setCurrentMediaItem(song);
-    unawaited(
-      _audioHandler.setSongQueue(
-        queueSongs: queue,
-        queueIndex: currentIndex,
-        currentSong: null,
-      ),
-    );
+    if (isPersonalFmActive) {
+      _syncPersonalFmQueue();
+      if (fmNatural && !isPreparing) _replenishPersonalFm();
+    } else {
+      unawaited(
+        _audioHandler.setSongQueue(queueSongs: queue, queueIndex: currentIndex),
+      );
+    }
     // 回滚（reason=recover）是对上一条目的恢复，不是本次请求的成功，
     // 计入成功率会把失败请求洗成成功。
     if (reason == 'recover') {
@@ -1678,18 +1682,14 @@ class PlayerController extends ChangeNotifier {
   }
 
   Future<bool> addToQueue(Song song) async {
+    if (isPersonalFmActive) return _insertPersonalFmSong(song, next: true);
+
     final songKey = song.hash.isNotEmpty ? song.hash : song.id;
     final currentSongKey = currentSong == null
         ? ''
         : (currentSong!.hash.isNotEmpty ? currentSong!.hash : currentSong!.id);
     if (songKey.isNotEmpty && songKey == currentSongKey) {
       return false;
-    }
-
-    if (isPersonalFmActive) {
-      _fmManualNext = PersonalFmTrack(song: song, isRecommendation: false);
-      _syncPersonalFmQueue();
-      return true;
     }
 
     final nextQueue = List<Song>.of(queue);
@@ -4100,8 +4100,33 @@ class PlayerController extends ChangeNotifier {
 
   List<PersonalFmSelection> get personalFmQueueEntries => _fmQueueEntries;
 
+  Iterable<PersonalFmSelection> get personalFmCandidates sync* {
+    final session = _fmSession;
+    if (session == null || !_isFmOwnerCurrent(session)) return;
+    for (final track in session.candidates) {
+      if (_hasFmInsert(track)) continue;
+      yield (
+        session: session,
+        track: track,
+        source: PersonalFmTrackSource.candidate,
+      );
+    }
+  }
+
+  Iterable<PersonalFmSelection> get personalFmHistory sync* {
+    final session = _fmSession;
+    if (session == null || !_isFmOwnerCurrent(session)) return;
+    for (final track in session.previousTracks) {
+      yield (
+        session: session,
+        track: track,
+        source: PersonalFmTrackSource.history,
+      );
+    }
+  }
+
   PersonalFmSelection? get personalFmCurrentSelection =>
-      _fmQueueEntries.firstOrNull;
+      _fmQueueEntries.where((entry) => entry.source == null).firstOrNull;
 
   bool _isFmOwnerCurrent(PersonalFmSession session) =>
       session.isOwnerCurrent?.call() ?? true;
@@ -4113,7 +4138,10 @@ class PlayerController extends ChangeNotifier {
     }
     return switch (pending.source) {
       null => identical(pending.track, _fmCurrent),
-      PersonalFmTrackSource.manual => identical(pending.track, _fmManualNext),
+      PersonalFmTrackSource.manual => _fmInserts.contains(pending.track),
+      PersonalFmTrackSource.candidate || PersonalFmTrackSource.restored =>
+        !_hasFmInsert(pending.track) &&
+            session.containsUpcoming(pending.track, pending.source!),
       final source => session.containsUpcoming(pending.track, source),
     };
   }
@@ -4122,27 +4150,29 @@ class PlayerController extends ChangeNotifier {
       ? !isPersonalFmActive && revision == _queueRevision
       : _isValidFmPending(fm) && fm == _peekFmNext();
 
-  Iterable<PersonalFmSelection> _fmUpcoming() sync* {
+  Iterable<PersonalFmSelection> _fmQueuedNext() sync* {
     final session = _fmSession;
     if (session == null || !_isFmOwnerCurrent(session)) return;
-    final manual = _fmManualNext;
-    if (manual != null) {
+    for (final manual in _fmInserts) {
       yield (
         session: session,
         track: manual,
         source: PersonalFmTrackSource.manual,
       );
     }
-    for (final entry in session.upcomingEntries) {
-      if (manual?.dedupeKey == entry.track.dedupeKey) continue;
+    for (final track in session.forwardTracks) {
+      if (_hasFmInsert(track)) continue;
       yield (
         session: session,
-        track: entry.track,
-        source: entry.isFromHistory
-            ? PersonalFmTrackSource.restored
-            : PersonalFmTrackSource.candidate,
+        track: track,
+        source: PersonalFmTrackSource.restored,
       );
     }
+  }
+
+  Iterable<PersonalFmSelection> _fmUpcoming() sync* {
+    yield* _fmQueuedNext();
+    yield* personalFmCandidates;
   }
 
   Iterable<Song> get upcomingPersonalFmSongs =>
@@ -4159,33 +4189,92 @@ class PlayerController extends ChangeNotifier {
     }
   }
 
-  void _syncPersonalFmQueue({bool publish = true}) {
+  void _syncPersonalFmQueue() {
     final session = _fmSession;
     final current = _fmCurrent;
     if (session == null || current == null) return;
-    final next = [
-      (
-        session: session,
-        track: current,
-        source: null as PersonalFmTrackSource?,
-      ),
-      ..._fmUpcoming(),
-    ];
-    if (listEquals(next, _fmQueueEntries)) return;
-    final previousNext = _fmQueueEntries.elementAtOrNull(1);
-    _fmQueueEntries = List.unmodifiable(next);
-    queue = next.map((entry) => entry.track.song).toList();
-    _committedQueueIndex = 0;
-    ++_queueRevision;
-    if (previousNext != next.elementAtOrNull(1)) _clearPreparedNext();
-    if (publish) {
-      unawaited(_audioHandler.setSongQueue(queueSongs: queue, queueIndex: 0));
-      notifyListeners();
+    final next = personalFmHistory.toList();
+    final index = next.length;
+    final currentEntry = (
+      session: session,
+      track: current,
+      source: null as PersonalFmTrackSource?,
+    );
+    final currentChanged = personalFmCurrentSelection != currentEntry;
+    next.add(currentEntry);
+    next.addAll(_fmQueuedNext());
+    if (!listEquals(next, _fmQueueEntries) ||
+        !identical(queue.elementAtOrNull(index), current.song)) {
+      _fmQueueEntries = List.unmodifiable(next);
+      queue = List.unmodifiable(next.map((entry) => entry.track.song));
+      ++_queueRevision;
+    }
+    _committedQueueIndex = index;
+    final following =
+        next.elementAtOrNull(index + 1) ?? personalFmCandidates.firstOrNull;
+    final nextChanged = _fmMediaNext != following;
+    _fmMediaNext = following;
+    if (nextChanged) _clearPreparedNext();
+    if (currentChanged || nextChanged) {
+      _publishPersonalFmMediaQueue();
     }
   }
 
+  void _publishPersonalFmMediaQueue() {
+    unawaited(
+      _audioHandler.setSongQueue(
+        queueSongs: [
+          _fmCurrent!.song,
+          if (_fmMediaNext case final next?) next.track.song,
+        ],
+        queueIndex: 0,
+      ),
+    );
+  }
+
   void _onFmSessionChanged() {
-    if (!_fmCommitting) _syncPersonalFmQueue();
+    if (_fmCommitting) return;
+    _syncPersonalFmQueue();
+    notifyListeners();
+  }
+
+  void _replenishPersonalFm() {
+    final session = _fmSession;
+    if (!isPersonalFmActive || session == null) return;
+    unawaited(
+      session.replenishWhilePlaying(
+        () =>
+            !_disposed &&
+            identical(_fmSession, session) &&
+            audioPlayer.playing &&
+            !isPreparing &&
+            !_fmCompleted &&
+            !_sleepFinishCurrentSong,
+      ),
+    );
+  }
+
+  bool appendPersonalFmSong(Song song) =>
+      isPersonalFmActive && _insertPersonalFmSong(song, next: false);
+
+  bool _hasFmInsert(PersonalFmTrack track) =>
+      _fmInserts.any((insert) => insert.dedupeKey == track.dedupeKey);
+
+  bool _insertPersonalFmSong(Song song, {required bool next}) {
+    final track = PersonalFmTrack(song: song, isRecommendation: false);
+    if (track.dedupeKey == _fmCurrent?.dedupeKey ||
+        _songKey(song) == _songKey(_fmCurrent!.song)) {
+      return false;
+    }
+    final index = _fmInserts.indexWhere(
+      (insert) => insert.dedupeKey == track.dedupeKey,
+    );
+    if (index < 0 && _fmInserts.length >= maxPersonalFmInserts) return false;
+    final entry = index < 0 ? track : _fmInserts.removeAt(index);
+    _fmInserts.insert(next ? 0 : _fmInserts.length, entry);
+    _syncPersonalFmQueue();
+    notifyListeners();
+    return true;
   }
 
   PersonalFmSession _fmSessionFor(String ownerKey) {
@@ -4268,12 +4357,18 @@ class PlayerController extends ChangeNotifier {
 
   void removePersonalFmSong(PersonalFmSelection selection) {
     final source = selection.source;
-    if (source == null || !_isValidFmPending(selection)) return;
+    if (source == null ||
+        source == PersonalFmTrackSource.history ||
+        !_isValidFmPending(selection)) {
+      return;
+    }
     if (source == PersonalFmTrackSource.manual) {
-      _fmManualNext = null;
+      _fmInserts.remove(selection.track);
       _syncPersonalFmQueue();
+      notifyListeners();
     } else {
       selection.session.removeUpcoming(selection.track, source);
+      if (source == PersonalFmTrackSource.candidate) _replenishPersonalFm();
     }
   }
 
@@ -4339,8 +4434,9 @@ class PlayerController extends ChangeNotifier {
     _fmCurrent = null;
     _fmEntry = null;
     _fmDislikedCurrent = false;
-    _fmManualNext = null;
+    _fmInserts.clear();
     _fmQueueEntries = const [];
+    _fmMediaNext = null;
     _fmCompleted = false;
   }
 
@@ -4509,14 +4605,13 @@ class PlayerController extends ChangeNotifier {
     final source = fm.source!;
     _fmCommitting = true;
     try {
-      if (source == PersonalFmTrackSource.manual) _fmManualNext = null;
+      if (source == PersonalFmTrackSource.manual) _fmInserts.remove(fm.track);
       session.commit(fm.track, source);
       _departFmTrack(session, natural: natural);
       _fmCurrent = fm.track;
       _fmEntry = fm.track.isRecommendation ? currentEntryId : null;
       _fmDislikedCurrent = false;
       _fmCompleted = false;
-      _syncPersonalFmQueue(publish: false);
     } finally {
       _fmCommitting = false;
     }
@@ -4543,8 +4638,6 @@ class PlayerController extends ChangeNotifier {
         playtimeSeconds: seconds,
         isOverplay: completed && !_fmDislikedCurrent,
         finalDeparture: finalDeparture,
-        canRefill: () =>
-            !_disposed && identical(_fmSession, session) && audioPlayer.playing,
       ),
     );
   }

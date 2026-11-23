@@ -84,7 +84,8 @@ class PersonalFmTrack {
     if (catalogId != null && catalogId.isNotEmpty) {
       return 'id:$catalogId';
     }
-    return 'hash:${song.hash}';
+    if (song.hash.isNotEmpty) return 'hash:${song.hash}';
+    return '${song.source.name}:${song.id}';
   }
 
   factory PersonalFmTrack.fromJson(Map<String, dynamic> json) {
