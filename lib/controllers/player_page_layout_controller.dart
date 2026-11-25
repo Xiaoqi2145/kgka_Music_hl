@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui' show Size;
 
 import 'package:flutter/foundation.dart';
@@ -9,7 +10,12 @@ import '../models/music_models.dart';
 
 /// 快捷区宿主类型。竖屏位置尚未设计，先以 portraitTbd 占位；接入时只需
 /// 换一个 [QuickActionPlacement] 实现并在竖屏页面加一个宿主分支。
-enum QuickActionHost { belowControls, portraitTbd }
+enum QuickActionHost { controlRow, portraitTbd }
+
+const double playerControlTargetSize = 48;
+const double playerPlayTargetSize = 56;
+const double playerCoreControlsWidth =
+    4 * playerControlTargetSize + playerPlayTargetSize;
 
 /// 某一屏幕尺寸下快捷区的显示策略。
 class QuickActionPlacementSpec {
@@ -28,7 +34,11 @@ class QuickActionPlacementSpec {
 abstract interface class QuickActionPlacement {
   const QuickActionPlacement();
 
-  QuickActionPlacementSpec resolve(Size size, {required bool veryTight});
+  QuickActionPlacementSpec resolve(
+    Size size, {
+    required bool veryTight,
+    required double controlWidth,
+  });
 }
 
 /// 一期策略：横屏显示快捷区；竖屏暂不增加（接口已留）。
@@ -36,7 +46,11 @@ class LandscapeOnlyPlacement implements QuickActionPlacement {
   const LandscapeOnlyPlacement();
 
   @override
-  QuickActionPlacementSpec resolve(Size size, {required bool veryTight}) {
+  QuickActionPlacementSpec resolve(
+    Size size, {
+    required bool veryTight,
+    required double controlWidth,
+  }) {
     final landscape = size.width > size.height;
     if (!landscape) {
       return const QuickActionPlacementSpec(
@@ -49,17 +63,19 @@ class LandscapeOnlyPlacement implements QuickActionPlacement {
       return const QuickActionPlacementSpec(
         show: false,
         maxSlots: 0,
-        host: QuickActionHost.belowControls,
+        host: QuickActionHost.controlRow,
       );
     }
-    // 手机与平板横屏共用同一宿主；手机保留 3 个槽位，给核心播放键留足
-    // 实际点击尺寸，超出的动作继续回落到「更多」。
-    final tablet = size.shortestSide >= 600;
-    final maxSlots = tablet ? 5 : 3;
+    // 核心键居中，两侧预留同样宽度；每侧只放完整的触控槽位。
+    final sideSlots =
+        (math.max(0.0, controlWidth - playerCoreControlsWidth) /
+                (2 * playerControlTargetSize))
+            .floor();
+    final maxSlots = math.min(sideSlots * 2, size.shortestSide >= 600 ? 5 : 3);
     return QuickActionPlacementSpec(
-      show: true,
+      show: maxSlots > 0,
       maxSlots: maxSlots,
-      host: QuickActionHost.belowControls,
+      host: QuickActionHost.controlRow,
     );
   }
 }
@@ -86,7 +102,7 @@ class QuickActionResolution {
   /// 最终真正渲染出来的动作（已过滤条件 / core，并按容量截断）。
   final List<PlayerAction> actions;
 
-  /// 因容量或条件回落「更多」面板的动作。
+  /// 满足使用条件、但当前控制行放不下的动作。
   final List<PlayerAction> overflow;
 
   /// 只取「最终真正渲染」的集合；不能取用户保存的全部选择。
@@ -108,7 +124,7 @@ QuickActionResolution resolveQuickActions({
     final action = byId[id];
     if (action == null || action.core) continue; // 忽略未知 ID 与核心控件
     final usable = isAvailable?.call(action) ?? action.available(player, song);
-    if (!usable) continue; // 条件不满足则回落「更多」
+    if (!usable) continue;
     if (!eligible.any((a) => a.id == id)) eligible.add(action);
   }
   if (!spec.show || spec.maxSlots <= 0) {
@@ -176,57 +192,42 @@ class PlayerPageLayoutController extends ChangeNotifier {
         .where((id) => kEditableActionIds.contains(id))
         .toSet()
         .toList(growable: false);
+    final saved = await preferences.setStringList(
+      prefsKey,
+      filtered.map((id) => id.name).toList(),
+    );
+    if (!saved) throw StateError('Could not save player shortcuts.');
     _saved = filtered;
     _hasCustomized = true;
     notifyListeners();
-    try {
-      await preferences.setStringList(
-        prefsKey,
-        filtered.map((id) => id.name).toList(),
-      );
-    } catch (error) {
-      // 写失败不回滚内存态：本次会话仍即时生效，下次启动回到上次成功值。
-      debugPrint('[KA Music][quick-actions] save failed: $error');
-    }
   }
 
   /// 恢复默认 = 删除键回到兼容模式（真正回滚，而非写入三个默认 ID）。
   Future<void> resetToDefault({required SharedPreferences preferences}) async {
+    final removed = await preferences.remove(prefsKey);
+    if (!removed) throw StateError('Could not reset player shortcuts.');
     _saved = const <PlayerActionId>[];
     _hasCustomized = false;
     notifyListeners();
-    try {
-      await preferences.remove(prefsKey);
-    } catch (error) {
-      debugPrint('[KA Music][quick-actions] reset failed: $error');
-    }
   }
 
   /// 供宿主快捷行与「更多」面板共用；[override] 为编辑态草稿。
   QuickActionResolution resolve({
     required Size size,
     required bool veryTight,
+    required double controlWidth,
     required PlayerController player,
     required Song song,
     required List<PlayerAction> all,
     List<PlayerActionId>? override,
   }) {
-    final spec = placement.resolve(size, veryTight: veryTight);
-    if (!_hasCustomized && override == null) {
-      return resolveQuickActions(
-        ids: kLegacyQuickActions,
-        spec: QuickActionPlacementSpec(
-          show: spec.show,
-          maxSlots: 3,
-          host: QuickActionHost.belowControls,
-        ),
-        all: all,
-        player: player,
-        song: song,
-      );
-    }
+    final spec = placement.resolve(
+      size,
+      veryTight: veryTight,
+      controlWidth: controlWidth,
+    );
     return resolveQuickActions(
-      ids: override ?? _saved,
+      ids: override ?? (_hasCustomized ? _saved : kLegacyQuickActions),
       spec: spec,
       all: all,
       player: player,

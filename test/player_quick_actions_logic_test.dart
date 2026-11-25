@@ -30,8 +30,7 @@ void main() {
         icon: Icons.circle,
         core: id.index >= 9,
         available: (_, _) => true,
-        showInMore: ({required bool isGrid, required bool includeNext}) =>
-            id.index < 9,
+        showInMore: ({required bool isGrid}) => id.index < 9,
         onTap: () {},
         tooltip: (_) => id.name,
       ),
@@ -40,39 +39,50 @@ void main() {
   group('LandscapeOnlyPlacement 策略矩阵', () {
     const placement = LandscapeOnlyPlacement();
 
-    QuickActionPlacementSpec spec(Size size, {bool veryTight = false}) =>
-        placement.resolve(size, veryTight: veryTight);
+    QuickActionPlacementSpec spec(
+      Size size, {
+      required double controlWidth,
+      bool veryTight = false,
+    }) => placement.resolve(
+      size,
+      veryTight: veryTight,
+      controlWidth: controlWidth,
+    );
 
     test('平板横屏显示 5 个槽位', () {
-      final s = spec(const Size(1024, 768));
+      final s = spec(const Size(1024, 768), controlWidth: 540);
       expect(s.show, isTrue);
       expect(s.maxSlots, 5);
-      expect(s.host, QuickActionHost.belowControls);
+      expect(s.host, QuickActionHost.controlRow);
     });
 
     test('手机横屏显示 3 个槽位', () {
-      final s = spec(const Size(800, 360));
+      final s = spec(const Size(800, 360), controlWidth: 450);
       expect(s.show, isTrue);
       expect(s.maxSlots, 3);
-      expect(spec(const Size(720, 360)).maxSlots, 3);
+      expect(spec(const Size(720, 360), controlWidth: 360).maxSlots, 2);
+      expect(spec(const Size(560, 360), controlWidth: 270).show, isFalse);
     });
 
     test('手机横屏低高度仍显示，只有 veryTight 隐藏', () {
-      final normal = spec(const Size(720, 360));
+      final normal = spec(const Size(720, 360), controlWidth: 440);
       expect(normal.show, isTrue);
       expect(normal.maxSlots, 3);
-      expect(spec(const Size(720, 360), veryTight: true).show, isFalse);
+      expect(
+        spec(const Size(720, 360), controlWidth: 440, veryTight: true).show,
+        isFalse,
+      );
     });
 
     test('竖屏暂不显示（portraitTbd 占位，D3 预留接口）', () {
-      final s = spec(const Size(400, 800));
+      final s = spec(const Size(400, 800), controlWidth: 360);
       expect(s.show, isFalse);
       expect(s.maxSlots, 0);
       expect(s.host, QuickActionHost.portraitTbd);
     });
 
     test('veryTight 横屏整行隐藏', () {
-      final s = spec(const Size(1024, 240), veryTight: true);
+      final s = spec(const Size(1024, 240), controlWidth: 540, veryTight: true);
       expect(s.show, isFalse);
     });
   });
@@ -86,8 +96,7 @@ void main() {
           icon: Icons.circle,
           core: false,
           available: (_, _) => true,
-          showInMore: ({required bool isGrid, required bool includeNext}) =>
-              true,
+          showInMore: ({required bool isGrid}) => true,
           onTap: () {},
           tooltip: (_) => id.name,
         ),
@@ -95,7 +104,7 @@ void main() {
     const shown = QuickActionPlacementSpec(
       show: true,
       maxSlots: 3,
-      host: QuickActionHost.belowControls,
+      host: QuickActionHost.controlRow,
     );
     const hidden = QuickActionPlacementSpec(
       show: false,
@@ -197,6 +206,7 @@ void main() {
             .resolve(
               size: const Size(1024, 768),
               veryTight: false,
+              controlWidth: 540,
               player: player,
               song: song,
               all: registry,
@@ -210,6 +220,7 @@ void main() {
             .resolve(
               size: const Size(800, 360),
               veryTight: false,
+              controlWidth: 450,
               player: player,
               song: song,
               all: registry,
@@ -256,43 +267,23 @@ void main() {
 
       PlayerAction action(PlayerActionId id) =>
           actions.singleWhere((action) => action.id == id);
-      bool visible(
-        PlayerActionId id, {
-        required bool isGrid,
-        required bool includeNext,
-      }) => action(id).showInMore(isGrid: isGrid, includeNext: includeNext);
+      bool visible(PlayerActionId id, {required bool isGrid}) =>
+          action(id).showInMore(isGrid: isGrid);
 
       expect(actions.length, 14);
       expect(actions.map((action) => action.id).toSet().length, 14);
       expect(actions.where((action) => !action.core).length, 9);
       bool alwaysVisible(PlayerActionId id) =>
-          visible(id, isGrid: true, includeNext: true) &&
-          visible(id, isGrid: true, includeNext: false) &&
-          visible(id, isGrid: false, includeNext: true) &&
-          visible(id, isGrid: false, includeNext: false);
+          visible(id, isGrid: true) && visible(id, isGrid: false);
       for (final id in kEditableActionIds) {
-        if (id == PlayerActionId.lyricPicker ||
-            id == PlayerActionId.addToNext) {
-          continue;
-        }
+        if (id == PlayerActionId.lyricPicker) continue;
         expect(alwaysVisible(id), isTrue, reason: id.name);
       }
-      expect(
-        visible(PlayerActionId.lyricPicker, isGrid: true, includeNext: true),
-        isFalse,
-      );
-      expect(
-        visible(PlayerActionId.addToNext, isGrid: false, includeNext: false),
-        isFalse,
-      );
-      expect(
-        visible(PlayerActionId.addToNext, isGrid: true, includeNext: true),
-        isTrue,
-      );
+      expect(visible(PlayerActionId.lyricPicker, isGrid: true), isFalse);
       expect(
         PlayerActionId.values
             .skip(9)
-            .every((id) => !visible(id, isGrid: false, includeNext: false)),
+            .every((id) => !visible(id, isGrid: false)),
         isTrue,
       );
     });

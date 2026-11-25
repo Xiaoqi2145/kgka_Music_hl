@@ -5,6 +5,7 @@ import '../../controllers/player_controller.dart';
 import '../../models/music_models.dart';
 import '../pages/desktop_lyrics_settings_page.dart';
 import 'audio_effects_sheet.dart';
+import 'audio_quality_sheet.dart';
 import 'playback_speed_sheet.dart';
 import 'sleep_timer_sheet.dart';
 import 'song_action_sheets.dart';
@@ -80,9 +81,8 @@ class PlayerAction {
   /// 当前歌曲 / 设备下是否可用；不可用的动作不会渲染，也不会占槽位。
   final bool Function(PlayerController player, Song song) available;
 
-  /// 是否出现在「更多」面板（封装既有的 isGrid / includeNext 规则）。
-  final bool Function({required bool isGrid, required bool includeNext})
-  showInMore;
+  /// 当前「更多」面板样式是否展示该动作。
+  final bool Function({required bool isGrid}) showInMore;
 
   /// 点击行为。在 build 阶段捕获 context，面板关闭后延迟调用仍然有效。
   final VoidCallback onTap;
@@ -118,6 +118,13 @@ List<PlayerAction> buildPlayerActions({
       p.isDesktopLyricsSupported;
   bool desktopEnabled(PlayerController p, Song _) => p.desktopLyricsEnabled;
   bool kugouOnly(PlayerController _, Song s) => s.source == SongSource.kugou;
+  bool canQueueNext(PlayerController p, Song s) {
+    final current = p.currentSong;
+    if (current == null) return true;
+    final currentKey = current.hash.isNotEmpty ? current.hash : current.id;
+    final songKey = s.hash.isNotEmpty ? s.hash : s.id;
+    return songKey.isEmpty || songKey != currentKey;
+  }
 
   PlayerAction editable({
     required PlayerActionId id,
@@ -127,8 +134,7 @@ List<PlayerAction> buildPlayerActions({
     String? tooltip,
     bool Function(PlayerController, Song)? available,
     IconData? Function(PlayerController)? iconBuilder,
-    bool Function({required bool isGrid, required bool includeNext})?
-    showInMore,
+    bool Function({required bool isGrid})? showInMore,
     String? Function(PlayerController, Song)? availabilityHint,
   }) {
     return PlayerAction(
@@ -152,7 +158,7 @@ List<PlayerAction> buildPlayerActions({
       icon: icon,
       core: true,
       available: always.available,
-      showInMore: ({required bool isGrid, required bool includeNext}) => false,
+      showInMore: ({required bool isGrid}) => false,
       onTap: () {},
       tooltip: (_) => label,
     );
@@ -184,8 +190,7 @@ List<PlayerAction> buildPlayerActions({
       icon: Icons.manage_search_rounded,
       onTap: onLyricPicker,
       // 竖屏「更多」是宫格，歌词页已有独立按钮，故不重复出现。
-      showInMore: ({required bool isGrid, required bool includeNext}) =>
-          !isGrid,
+      showInMore: ({required bool isGrid}) => !isGrid,
     ),
     editable(
       id: PlayerActionId.sleepTimer,
@@ -220,10 +225,10 @@ List<PlayerAction> buildPlayerActions({
     ),
     editable(
       id: PlayerActionId.addToNext,
-      label: '下一首',
-      icon: Icons.queue_music_rounded,
-      showInMore: ({required bool isGrid, required bool includeNext}) =>
-          includeNext,
+      label: '下一首播放',
+      icon: Icons.playlist_play_rounded,
+      available: canQueueNext,
+      availabilityHint: (_, _) => '歌曲已在播放中',
       onTap: () => addSongToQueueWithFeedback(
         context: context,
         player: player,
@@ -251,7 +256,7 @@ List<PlayerAction> buildPlayerActions({
 extension PlayerActionTooltip on PlayerAction {
   String tooltipFor(PlayerController player) {
     return switch (id) {
-      PlayerActionId.audioQuality => '音质 · ${player.audioQuality.badge}',
+      PlayerActionId.audioQuality => '音质 · ${player.audioQuality.tierName}',
       PlayerActionId.audioEffects => '音效 · ${player.audioEffectsLabel}',
       _ => tooltip(player),
     };
@@ -277,8 +282,11 @@ SongSheetAction playerActionToSheetAction(
     case PlayerActionId.audioQuality:
       return SongSheetAction(
         icon: action.iconFor(player),
-        title: isGrid ? '音质' : '音质：${player.audioQuality.label}',
-        subtitle: isGrid ? player.audioQuality.badge : '切换当前播放音质',
+        title: '音质',
+        subtitleBuilder: (_) => Align(
+          alignment: isGrid ? Alignment.center : Alignment.centerLeft,
+          child: AudioQualityBadge(quality: player.audioQuality),
+        ),
         isGrid: isGrid,
         onTap: tap,
       );
@@ -342,7 +350,7 @@ SongSheetAction playerActionToSheetAction(
     case PlayerActionId.addToNext:
       return SongSheetAction(
         icon: action.iconFor(player),
-        title: '下一首',
+        title: action.label,
         isGrid: isGrid,
         onTap: tap,
       );
@@ -374,5 +382,5 @@ String formatSleepRemaining(Duration? remaining) {
 class _Always {
   const _Always();
   bool available(PlayerController player, Song song) => true;
-  bool showInMore({required bool isGrid, required bool includeNext}) => true;
+  bool showInMore({required bool isGrid}) => true;
 }

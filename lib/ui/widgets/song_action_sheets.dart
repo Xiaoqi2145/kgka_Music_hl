@@ -32,12 +32,14 @@ Future<void> showSongActionSheet({
   required BuildContext context,
   required Song song,
   required List<SongSheetAction> actions,
+  bool isScrollControlled = false,
 }) {
   final gridActions = actions.where((a) => a.isGrid).toList();
   final listActions = actions.where((a) => !a.isGrid).toList();
 
   return showModalBottomSheet<void>(
     context: context,
+    isScrollControlled: isScrollControlled,
     showDragHandle: true,
     backgroundColor: Theme.of(context).colorScheme.surface,
     builder: (sheetContext) {

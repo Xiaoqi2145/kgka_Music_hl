@@ -160,7 +160,6 @@ List<SongSheetAction> _playerMoreActions({
   required Set<PlayerActionId> excludeIds,
   required VoidCallback onStartEdit,
   bool isGrid = false,
-  bool includeNext = false,
 }) {
   final all = buildPlayerActions(
     context: context,
@@ -181,7 +180,7 @@ List<SongSheetAction> _playerMoreActions({
     ),
     for (final action in all)
       if (!action.core &&
-          action.showInMore(isGrid: isGrid, includeNext: includeNext) &&
+          action.showInMore(isGrid: isGrid) &&
           action.available(player, song) &&
           !excludeIds.contains(action.id))
         playerActionToSheetAction(action, isGrid: isGrid, player: player),
@@ -214,15 +213,20 @@ Future<void> _showAudioQualityPicker(
   final quality = await showAudioQualitySheet(
     context: context,
     selected: player.audioQuality,
-    title: '切换音质',
-    subtitle: '会重新加载当前歌曲并尽量保持播放进度',
+    title: '播放音质',
   );
-  if (quality == null) {
-    return;
+  if (quality != null && context.mounted) {
+    await _applyAudioQuality(player, quality);
   }
+}
 
+Future<void> _applyAudioQuality(
+  PlayerController player,
+  AudioQuality quality,
+) async {
+  if (quality == player.audioQuality) return;
   await player.setAudioQuality(quality, reloadCurrent: true);
-  Toast.success('已切换到 ${quality.label}');
+  Toast.success('已切换到 ${quality.tierName}音质');
 }
 
 class _PlayerBodyState extends State<_PlayerBody> {
@@ -236,6 +240,7 @@ class _PlayerBodyState extends State<_PlayerBody> {
   bool _editing = false;
   List<PlayerActionId>? _draft;
   bool _resetToLegacy = false;
+  bool _saving = false;
 
   bool get _lyricPageActive => _page == 1 && !_pageScrolling;
   bool get _lyricPageVisible => _page == 1 || _pageScrolling;
@@ -259,10 +264,15 @@ class _PlayerBodyState extends State<_PlayerBody> {
   }
 
   void _onDraftChanged(List<PlayerActionId> next) {
-    setState(() => _draft = next);
+    if (_saving) return;
+    setState(() {
+      _draft = next;
+      _resetToLegacy = false;
+    });
   }
 
   void _cancelEdit() {
+    if (_saving) return;
     setState(() {
       _editing = false;
       _draft = null;
@@ -270,27 +280,30 @@ class _PlayerBodyState extends State<_PlayerBody> {
     });
   }
 
-  void _commitEdit() {
+  Future<void> _commitEdit() async {
+    if (_saving) return;
     final controller = PlayerPageLayoutController.instance;
     final draft = _draft ?? <PlayerActionId>[];
-    final prefs = SharedPreferences.getInstance();
-    if (_resetToLegacy) {
-      unawaited(
-        prefs.then((prefs) {
-          return controller.resetToDefault(preferences: prefs);
-        }),
-      );
-    } else {
-      unawaited(
-        prefs.then((prefs) {
-          return controller.setQuickActions(draft, preferences: prefs);
-        }),
-      );
+    setState(() => _saving = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_resetToLegacy) {
+        await controller.resetToDefault(preferences: prefs);
+      } else {
+        await controller.setQuickActions(draft, preferences: prefs);
+      }
+      if (!mounted) return;
+      _saving = false;
+      _cancelEdit();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      Toast.error('快捷动作保存失败，请重试');
     }
-    _cancelEdit();
   }
 
   void _resetEdit() {
+    if (_saving) return;
     setState(() {
       _draft = <PlayerActionId>[...kLegacyQuickActions];
       _resetToLegacy = true;
@@ -316,27 +329,10 @@ class _PlayerBodyState extends State<_PlayerBody> {
         song: widget.song,
       ),
     );
-    final veryTight = size.height < 250;
     final draft = _draft ?? const <PlayerActionId>[];
-    final editorResolution = layout.resolve(
-      size: const Size(1024, 768),
-      veryTight: false,
-      player: widget.player,
-      song: widget.song,
-      all: allActions,
-      override: draft,
-    );
-    final resolution = layout.resolve(
-      size: size,
-      veryTight: veryTight,
-      player: widget.player,
-      song: widget.song,
-      all: allActions,
-      override: _editing ? draft : null,
-    );
 
     return AnimatedBuilder(
-      animation: Listenable.merge(<Listenable>[layout, widget.player]),
+      animation: layout,
       builder: (context, _) => PopScope<Object?>(
         canPop: !_editing,
         onPopInvokedWithResult: (didPop, _) {
@@ -354,91 +350,122 @@ class _PlayerBodyState extends State<_PlayerBody> {
                 _ArtworkBackground(song: widget.song, player: widget.player),
                 // Edge-to-edge is mandatory on API 36. Keep player controls
                 // inside the current system-bar/cutout insets in both orientations.
-                SafeArea(
-                  child: Column(
-                    children: [
-                      if (!landscape)
-                        _TopBar(
+                Positioned.fill(
+                  child: SafeArea(
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final safeSize = constraints.biggest;
+                        final resolution = layout.resolve(
+                          size: size,
+                          veryTight: safeSize.height < 250,
+                          controlWidth: landscape
+                              ? _LandscapePlayerContent.controlWidth(safeSize)
+                              : 0,
                           player: widget.player,
-                          auth: widget.auth,
                           song: widget.song,
-                          onClose: widget.onClose,
-                          onArtistTap: _openArtist,
-                          excludeIds: resolution.excludeIds,
-                          onStartEdit: _startEdit,
-                          editing: _editing,
-                        ),
-                      Expanded(
-                        child: landscape
-                            ? _LandscapePlayerContent(
-                                player: widget.player,
-                                auth: widget.auth,
-                                song: widget.song,
-                                resolution: resolution,
-                                editing: _editing,
-                                excludeIds: resolution.excludeIds,
-                                onStartEdit: _startEdit,
-                                onClose: widget.onClose,
-                                onQueue: widget.onQueue,
-                                onArtistTap: _openArtist,
-                              )
-                            : NotificationListener<ScrollNotification>(
-                                onNotification: _handlePageScrollNotification,
-                                child: PageView(
-                                  controller: _pageController,
-                                  allowImplicitScrolling: true,
-                                  onPageChanged: (value) =>
-                                      _setPageState(page: value),
-                                  children: [
-                                    TickerMode(
-                                      enabled: _page == 0 || _pageScrolling,
-                                      child: _PosterPlayerPage(
-                                        key: const PageStorageKey(
-                                          'poster-player-page',
+                          all: allActions,
+                          override: _editing ? draft : null,
+                        );
+                        return Stack(
+                          children: [
+                            Column(
+                              children: [
+                                if (!landscape)
+                                  _TopBar(
+                                    player: widget.player,
+                                    auth: widget.auth,
+                                    song: widget.song,
+                                    onClose: widget.onClose,
+                                    onArtistTap: _openArtist,
+                                    excludeIds: resolution.excludeIds,
+                                    onStartEdit: _startEdit,
+                                    editing: _editing,
+                                  ),
+                                Expanded(
+                                  child: landscape
+                                      ? _LandscapePlayerContent(
+                                          player: widget.player,
+                                          auth: widget.auth,
+                                          song: widget.song,
+                                          resolution: resolution,
+                                          editing: _editing,
+                                          onStartEdit: _startEdit,
+                                          onClose: widget.onClose,
+                                          onQueue: widget.onQueue,
+                                          onArtistTap: _openArtist,
+                                        )
+                                      : NotificationListener<
+                                          ScrollNotification
+                                        >(
+                                          onNotification:
+                                              _handlePageScrollNotification,
+                                          child: PageView(
+                                            controller: _pageController,
+                                            allowImplicitScrolling: true,
+                                            onPageChanged: (value) =>
+                                                _setPageState(page: value),
+                                            children: [
+                                              TickerMode(
+                                                enabled:
+                                                    _page == 0 ||
+                                                    _pageScrolling,
+                                                child: _PosterPlayerPage(
+                                                  key: const PageStorageKey(
+                                                    'poster-player-page',
+                                                  ),
+                                                  player: widget.player,
+                                                  song: widget.song,
+                                                  resolution: resolution,
+                                                  editing: _editing,
+                                                  onQueue: widget.onQueue,
+                                                ),
+                                              ),
+                                              TickerMode(
+                                                enabled: _lyricPageVisible,
+                                                child: _LyricPlayerPage(
+                                                  key: const PageStorageKey(
+                                                    'lyric-player-page',
+                                                  ),
+                                                  player: widget.player,
+                                                  song: widget.song,
+                                                  focusRequest:
+                                                      _lyricFocusRequest,
+                                                  isPageActive:
+                                                      _lyricPageActive,
+                                                  isPageVisible:
+                                                      _lyricPageVisible,
+                                                  isPageTransitioning:
+                                                      _pageScrolling,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ),
-                                        player: widget.player,
-                                        song: widget.song,
-                                        resolution: resolution,
-                                        editing: _editing,
-                                        onQueue: widget.onQueue,
-                                      ),
-                                    ),
-                                    TickerMode(
-                                      enabled: _lyricPageVisible,
-                                      child: _LyricPlayerPage(
-                                        key: const PageStorageKey(
-                                          'lyric-player-page',
-                                        ),
-                                        player: widget.player,
-                                        song: widget.song,
-                                        focusRequest: _lyricFocusRequest,
-                                        isPageActive: _lyricPageActive,
-                                        isPageVisible: _lyricPageVisible,
-                                        isPageTransitioning: _pageScrolling,
-                                      ),
-                                    ),
-                                  ],
                                 ),
+                                if (!landscape) _PageDots(page: _page),
+                              ],
+                            ),
+                            if (_editing)
+                              PlayerQuickActionEditor(
+                                all: allActions,
+                                draft: draft,
+                                resolution: resolution,
+                                player: widget.player,
+                                song: widget.song,
+                                onChanged: _onDraftChanged,
+                                onCommit: _commitEdit,
+                                onCancel: _cancelEdit,
+                                onReset: _resetEdit,
+                                availableSize: safeSize,
+                                landscape: landscape,
+                                saving: _saving,
                               ),
-                      ),
-                      if (!landscape) _PageDots(page: _page),
-                    ],
+                          ],
+                        );
+                      },
+                    ),
                   ),
                 ),
-                // D4: 覆盖层放在 Stack 顶层；它自身给底部控制行留出可交互区域。
-                if (_editing)
-                  PlayerQuickActionEditor(
-                    all: allActions,
-                    draft: draft,
-                    resolution: editorResolution,
-                    player: widget.player,
-                    song: widget.song,
-                    onChanged: _onDraftChanged,
-                    onCommit: _commitEdit,
-                    onCancel: _cancelEdit,
-                    onReset: _resetEdit,
-                    bottomInset: landscape ? 148 : 190,
-                  ),
               ],
             ),
           ),
@@ -708,7 +735,6 @@ class _LandscapePlayerContent extends StatelessWidget {
     required this.song,
     required this.resolution,
     required this.editing,
-    required this.excludeIds,
     required this.onStartEdit,
     required this.onClose,
     required this.onQueue,
@@ -720,11 +746,32 @@ class _LandscapePlayerContent extends StatelessWidget {
   final Song song;
   final QuickActionResolution resolution;
   final bool editing;
-  final Set<PlayerActionId> excludeIds;
   final VoidCallback onStartEdit;
   final VoidCallback onClose;
   final VoidCallback onQueue;
   final ValueChanged<Song> onArtistTap;
+
+  static const _maxWidth = 1180.0;
+
+  static EdgeInsets _padding(bool compact) => compact
+      ? const EdgeInsets.fromLTRB(14, 4, 16, 8)
+      : const EdgeInsets.fromLTRB(24, 10, 30, 14);
+
+  static double _columnGap(bool compact) => compact ? 18 : 32;
+
+  static double controlWidth(Size available) {
+    final compact = available.height < 350;
+    final columnsWidth =
+        math.min(available.width, _maxWidth) -
+        _padding(compact).horizontal -
+        _columnGap(compact);
+    final proportionalWidth = columnsWidth * 12 / 21;
+    // 为横屏手机的默认 3 项留出左右各两个槽位，左栏至少保留 244。
+    const defaultShortcutWidth =
+        playerCoreControlsWidth + 4 * playerControlTargetSize;
+    final prioritizedWidth = math.min(columnsWidth - 244, defaultShortcutWidth);
+    return math.max(0.0, math.max(proportionalWidth, prioritizedWidth));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -733,21 +780,16 @@ class _LandscapePlayerContent extends StatelessWidget {
         final compact = constraints.maxHeight < 350;
         return Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1180),
+            constraints: const BoxConstraints(maxWidth: _maxWidth),
             child: Padding(
-              padding: EdgeInsets.fromLTRB(
-                compact ? 14 : 24,
-                compact ? 4 : 10,
-                compact ? 16 : 30,
-                compact ? 8 : 14,
-              ),
+              padding: _padding(compact),
               child: Column(
                 children: [
                   _LandscapeHeader(
                     player: player,
                     auth: auth,
                     song: song,
-                    excludeIds: excludeIds,
+                    excludeIds: resolution.excludeIds,
                     onStartEdit: onStartEdit,
                     editing: editing,
                     onClose: onClose,
@@ -759,16 +801,15 @@ class _LandscapePlayerContent extends StatelessWidget {
                     child: Row(
                       children: [
                         Expanded(
-                          flex: 9,
                           child: _LandscapeArtworkShowcase(
                             player: player,
                             song: song,
                             compact: compact,
                           ),
                         ),
-                        SizedBox(width: compact ? 18 : 34),
-                        Expanded(
-                          flex: 12,
+                        SizedBox(width: _columnGap(compact)),
+                        SizedBox(
+                          width: controlWidth(constraints.biggest),
                           child: _LandscapeRightPanel(
                             player: player,
                             resolution: resolution,
@@ -889,6 +930,7 @@ class _LandscapeHeader extends StatelessWidget {
     showSongActionSheet(
       context: context,
       song: song,
+      isScrollControlled: MediaQuery.sizeOf(context).height < 300,
       actions: _playerMoreActions(
         context: context,
         song: song,
@@ -1115,11 +1157,10 @@ class _LandscapeRightPanel extends StatelessWidget {
             _Controls(
               player: player,
               bright: true,
+              landscape: true,
               onQueue: onQueue,
               resolution: resolution,
               editing: editing,
-              compactOverride: veryTight,
-              denseOverride: veryTight,
             ),
           ],
         );
@@ -1429,7 +1470,6 @@ class _TopBar extends StatelessWidget {
         excludeIds: excludeIds,
         onStartEdit: onStartEdit,
         isGrid: true,
-        includeNext: true,
       ),
     );
   }
@@ -3383,8 +3423,7 @@ class _Controls extends StatelessWidget {
     this.resolution,
     this.editing = false,
     this.bright = false,
-    this.compactOverride = false,
-    this.denseOverride = false,
+    this.landscape = false,
   });
 
   final PlayerController player;
@@ -3392,8 +3431,7 @@ class _Controls extends StatelessWidget {
   final QuickActionResolution? resolution;
   final bool editing;
   final bool bright;
-  final bool compactOverride;
-  final bool denseOverride;
+  final bool landscape;
 
   @override
   Widget build(BuildContext context) {
@@ -3403,48 +3441,49 @@ class _Controls extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final compact = compactOverride || constraints.maxWidth < 360;
-        final dense = denseOverride || constraints.maxHeight < 260;
+        final compact = constraints.maxWidth < 360;
+        final dense = constraints.maxHeight < 260;
         final tight = constraints.maxHeight < 220;
-        final edgeButtonSize = tight
+        final edgeButtonSize = landscape
+            ? playerControlTargetSize
+            : tight
             ? 30.0
             : (dense ? 34.0 : (compact ? 40.0 : 44.0));
-        final edgeIconSize = dense ? 21.0 : (compact ? 24.0 : 27.0);
-        final skipButtonSize = dense ? 42.0 : (compact ? 50.0 : 56.0);
-        final skipIconSize = dense ? 33.0 : (compact ? 40.0 : 46.0);
-        final playButtonSize = dense ? 58.0 : (compact ? 72.0 : 82.0);
-        final playIconSize = dense ? 46.0 : (compact ? 56.0 : 64.0);
-        final gap = dense ? 3.0 : (compact ? 5.0 : 9.0);
-        final quickSize = compact ? 26.0 : edgeButtonSize;
-        final quickIconSize = compact ? 18.0 : edgeIconSize;
-        final quickActions = resolution?.show == true
-            ? resolution!.actions
-            : const <PlayerAction>[];
-        final leadingQuickActions = quickActions
-            .take((quickActions.length + 1) ~/ 2)
-            .toList(growable: false);
-        final trailingQuickActions = quickActions
-            .skip((quickActions.length + 1) ~/ 2)
-            .toList(growable: false);
+        final edgeIconSize = landscape
+            ? 24.0
+            : (dense ? 21.0 : (compact ? 24.0 : 27.0));
+        final skipButtonSize = landscape
+            ? playerControlTargetSize
+            : (dense ? 42.0 : (compact ? 50.0 : 56.0));
+        final skipIconSize = landscape
+            ? 34.0
+            : (dense ? 33.0 : (compact ? 40.0 : 46.0));
+        final playButtonSize = landscape
+            ? playerPlayTargetSize
+            : (dense ? 58.0 : (compact ? 72.0 : 82.0));
+        final playIconSize = landscape
+            ? 44.0
+            : (dense ? 46.0 : (compact ? 56.0 : 64.0));
+        final gap = landscape ? 0.0 : (dense ? 3.0 : (compact ? 5.0 : 9.0));
+        final quickActions = resolution?.actions ?? const <PlayerAction>[];
+        // 优先级靠前的动作贴近核心键，在左右两侧交替放置。
+        final leadingQuickActions = [
+          for (var i = quickActions.length - 1; i >= 0; i--)
+            if (i.isEven) quickActions[i],
+        ];
+        final trailingQuickActions = [
+          for (var i = 1; i < quickActions.length; i += 2) quickActions[i],
+        ];
         Widget quickBar(List<PlayerAction> actions) => PlayerQuickActionBar(
-          resolution: QuickActionResolution(
-            show: actions.isNotEmpty,
-            maxSlots: actions.length,
-            actions: actions,
-            overflow: const <PlayerAction>[],
-          ),
+          actions: actions,
           player: player,
-          size: quickSize,
-          iconSize: quickIconSize,
+          size: playerControlTargetSize,
           color: color,
-          gap: gap,
           editing: editing,
+          onQualitySelected: (quality) => _applyAudioQuality(player, quality),
         );
 
-        final quickSlotExtent = compact ? 28.0 : (quickSize + gap);
-        final leadingWidth = quickSlotExtent * leadingQuickActions.length;
-        final trailingWidth = quickSlotExtent * trailingQuickActions.length;
-        final sideWidth = math.max(leadingWidth, trailingWidth);
+        final sideWidth = playerControlTargetSize * leadingQuickActions.length;
         final core = Row(
           mainAxisSize: MainAxisSize.min,
           mainAxisAlignment: MainAxisAlignment.center,
@@ -3529,9 +3568,12 @@ class _Controls extends StatelessWidget {
             ),
           ],
         );
-        return FittedBox(
-          fit: BoxFit.scaleDown,
+        if (!landscape || constraints.maxWidth < playerCoreControlsWidth) {
+          return FittedBox(fit: BoxFit.scaleDown, child: core);
+        }
+        return Center(
           child: Row(
+            key: const Key('player-landscape-control-row'),
             mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.center,

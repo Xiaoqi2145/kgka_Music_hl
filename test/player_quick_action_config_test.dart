@@ -22,7 +22,7 @@ void main() {
     );
     await pumpQuickActionPlayer(tester);
 
-    expect(find.byTooltip('音质 · 128K'), findsOneWidget);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
     expect(find.byTooltip('倍速播放'), findsOneWidget);
     expect(find.byTooltip('更换歌词'), findsNothing);
     expect(find.byTooltip('音效 · 关闭'), findsNothing);
@@ -33,7 +33,7 @@ void main() {
     );
 
     await openMoreSheet(tester);
-    expect(find.text('音质：标准音质'), findsNothing);
+    expect(find.text('音质'), findsNothing);
     expect(find.text('倍速播放'), findsNothing);
     expect(find.text('音效'), findsOneWidget);
     expect(find.text('更换歌词'), findsOneWidget);
@@ -53,9 +53,9 @@ void main() {
     for (final bar in tester.widgetList<PlayerQuickActionBar>(
       find.byType(PlayerQuickActionBar),
     )) {
-      expect(bar.resolution.actions, isEmpty);
+      expect(bar.actions, isEmpty);
     }
-    expect(find.byTooltip('音质 · 128K'), findsNothing);
+    expect(find.byTooltip('音质 · 标准'), findsNothing);
 
     await openMoreSheet(tester);
     expect(find.text('音质'), findsOneWidget);
@@ -76,7 +76,7 @@ void main() {
     await pumpQuickActionPlayer(tester, size: kPhoneLandscape);
 
     expect(find.byTooltip('倍速播放'), findsOneWidget);
-    expect(find.byTooltip('音质 · 128K'), findsOneWidget);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
     expect(find.byTooltip('音效 · 关闭'), findsOneWidget);
     expect(find.byTooltip('定时播放'), findsNothing);
 
@@ -88,7 +88,7 @@ void main() {
     await pumpQuickActionPlayer(tester, size: kPhoneLandscape);
 
     expect(find.byTooltip('更换歌词'), findsOneWidget);
-    expect(find.byTooltip('音质 · 128K'), findsOneWidget);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
     expect(find.byTooltip('音效 · 关闭'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -107,12 +107,12 @@ void main() {
     final lyrics = tester.getRect(find.byTooltip('更换歌词'));
     expect((lyrics.center.dy - queue.center.dy).abs(), lessThan(1));
     expect(lyrics.height, lessThanOrEqualTo(queue.height));
-    expect(find.byTooltip('音质 · 128K'), findsOneWidget);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
     expect(find.byTooltip('音效 · 关闭'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('720x360 横屏使用 3 个槽位且控制行不溢出', (tester) async {
+  testWidgets('720x360 横屏保留前两项，收起其余动作且控制行不溢出', (tester) async {
     await prepareQuickActionTests(
       quickActionPrefs([
         PlayerActionId.lyricPicker,
@@ -124,9 +124,26 @@ void main() {
     await pumpQuickActionPlayer(tester, size: const Size(720, 360));
 
     expect(find.byTooltip('更换歌词'), findsOneWidget);
-    expect(find.byTooltip('音质 · 128K'), findsOneWidget);
-    expect(find.byTooltip('音效 · 关闭'), findsOneWidget);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
+    expect(find.byTooltip('音效 · 关闭'), findsNothing);
     expect(find.byTooltip('倍速播放'), findsNothing);
+    expect(tester.getSize(find.byTooltip('音质 · 标准')), const Size(48, 48));
+    expect(tester.getSize(find.byTooltip('暂停')), const Size(56, 56));
+    await openMoreSheet(tester);
+    expect(find.text('音效'), findsOneWidget);
+    expect(find.text('倍速播放'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('窄横屏收起快捷动作并保留核心触控面积', (tester) async {
+    await pumpQuickActionPlayer(tester, size: const Size(560, 360));
+
+    expect(tester.getSize(find.byTooltip('暂停')), const Size(56, 56));
+    expect(tester.getSize(find.byTooltip('播放列表')), const Size(48, 48));
+    expect(find.byTooltip('音质 · 标准'), findsNothing);
+    await openMoreSheet(tester);
+    expect(find.text('音质'), findsOneWidget);
+    expect(find.text('SD'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -143,6 +160,21 @@ void main() {
       find.byKey(const Key('quick-action-candidate-playbackSpeed')),
       findsOneWidget,
     );
+    expect(find.text('2/2'), findsOneWidget);
+    expect(find.text('在「更多」中'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('极矮横屏仍能打开编辑器并点击完成', (tester) async {
+    await pumpQuickActionPlayer(tester, size: const Size(1024, 240));
+    await openQuickActionEditor(tester);
+
+    final panel = find.byType(PlayerQuickActionEditor);
+    expect(tester.getRect(panel).top, greaterThanOrEqualTo(0));
+    expect(find.text('完成').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('完成'));
+    await pumpQuickActionFrames(tester);
+    expect(panel, findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -175,15 +207,10 @@ void main() {
 
     final queue = tester.getRect(find.byTooltip('播放列表'));
     final lyrics = tester.getRect(find.byTooltip('更换歌词'));
-    final quality = tester.getRect(find.byTooltip('音质 · 128K'));
+    final quality = tester.getRect(find.byTooltip('音质 · 标准'));
     final effects = tester.getRect(find.byTooltip('音效 · 关闭'));
     final controls = tester.getRect(
-      find
-          .ancestor(
-            of: find.byTooltip('播放列表'),
-            matching: find.byType(FittedBox),
-          )
-          .first,
+      find.byKey(const Key('player-landscape-control-row')),
     );
 
     expect((lyrics.center.dy - queue.center.dy).abs(), lessThan(1));
@@ -206,8 +233,7 @@ void main() {
     for (final bar in tester.widgetList<PlayerQuickActionBar>(
       find.byType(PlayerQuickActionBar),
     )) {
-      expect(bar.resolution.actions, isEmpty);
-      expect(bar.resolution.excludeIds, isEmpty);
+      expect(bar.actions, isEmpty);
     }
   });
 

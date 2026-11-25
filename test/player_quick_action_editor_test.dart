@@ -69,7 +69,7 @@ void main() {
     await tester.tap(find.byTooltip('移除 音质'));
     await pumpQuickActionFrames(tester);
     await tapQuickActionCandidate(tester, PlayerActionId.playbackSpeed);
-    expect(find.byTooltip('音质 · 128K'), findsNothing);
+    expect(find.byTooltip('音质 · 标准'), findsNothing);
     expect(find.byTooltip('倍速播放'), findsWidgets);
     expect(PlayerPageLayoutController.instance.saved, [
       PlayerActionId.audioQuality,
@@ -91,7 +91,7 @@ void main() {
     ]);
 
     await openMoreSheet(tester);
-    expect(find.text('音质：标准音质'), findsOneWidget);
+    expect(find.text('音质'), findsOneWidget);
     expect(find.text('倍速播放'), findsNothing);
     expect(find.text('定时播放'), findsNothing);
   });
@@ -116,9 +116,33 @@ void main() {
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.containsKey(PlayerPageLayoutController.prefsKey), isFalse);
     expect(find.byTooltip('更换歌词'), findsWidgets);
-    expect(find.byTooltip('音质 · 128K'), findsOneWidget);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
     expect(find.byTooltip('音效 · 关闭'), findsOneWidget);
     expect(find.byTooltip('倍速播放'), findsNothing);
+  });
+
+  testWidgets('恢复默认后继续添加动作，完成时保存最终草稿', (tester) async {
+    await prepareQuickActionTests(
+      quickActionPrefs([PlayerActionId.sleepTimer]),
+    );
+    await pumpQuickActionPlayer(tester);
+    await openQuickActionEditor(tester);
+    await tester.tap(find.text('恢复默认'));
+    await pumpQuickActionFrames(tester);
+    await tapQuickActionCandidate(tester, PlayerActionId.playbackSpeed);
+
+    await tester.tap(find.text('完成'));
+    await pumpQuickActionFrames(tester);
+
+    final prefs = await SharedPreferences.getInstance();
+    expect(
+      prefs.getStringList(PlayerPageLayoutController.prefsKey),
+      [
+        ...kLegacyQuickActions,
+        PlayerActionId.playbackSpeed,
+      ].map((id) => id.name).toList(),
+    );
+    expect(find.byTooltip('倍速播放'), findsOneWidget);
   });
 
   testWidgets('条件动作灰显并注明原因，勾选后不占槽位', (tester) async {

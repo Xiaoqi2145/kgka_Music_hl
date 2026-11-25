@@ -59,7 +59,19 @@ class FakePlayer extends ChangeNotifier implements PlayerController {
   LyricDisplayMode get lyricDisplayMode =>
       LyricDisplayMode.lyricsWithTranslation;
   @override
-  AudioQuality get audioQuality => AudioQuality.standard;
+  AudioQuality audioQuality = AudioQuality.standard;
+  bool? reloadCurrentForQuality;
+
+  @override
+  Future<void> setAudioQuality(
+    AudioQuality quality, {
+    bool reloadCurrent = false,
+  }) async {
+    reloadCurrentForQuality = reloadCurrent;
+    audioQuality = quality;
+    notifyListeners();
+  }
+
   @override
   String get playbackSpeedLabel => '1.0x';
   String get audioQualityLabel => '标准';
@@ -102,22 +114,25 @@ Future<void> pumpQuickActionPlayer(
   WidgetTester tester, {
   Size size = kTabletLandscape,
   Song? song,
+  FakePlayer? fakePlayer,
 }) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  final player = FakePlayer(
-    song:
-        song ??
-        const Song(
-          id: 'test',
-          hash: 'test',
-          title: 'Test song',
-          artist: 'Test artist',
-          source: SongSource.kugou,
-        ),
-  );
+  final player =
+      fakePlayer ??
+      FakePlayer(
+        song:
+            song ??
+            const Song(
+              id: 'test',
+              hash: 'test',
+              title: 'Test song',
+              artist: 'Test artist',
+              source: SongSource.kugou,
+            ),
+      );
   final auth = FakeAuth();
   final theme = ThemeController();
   addTearDown(player.dispose);

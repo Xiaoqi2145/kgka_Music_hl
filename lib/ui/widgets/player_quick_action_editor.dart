@@ -9,8 +9,7 @@ import 'player_page_actions.dart';
 
 /// 播放页内快捷动作编辑器（D4）。
 ///
-/// 编辑面板只占下半屏，播放页原控制行保持可见并作为实时预览。面板本身
-/// 使用不透明深色底，避免歌词透过小字号内容影响可读性。
+/// 播放页控制行作为即时预览，编辑面板内的内容可独立滚动。
 class PlayerQuickActionEditor extends StatelessWidget {
   const PlayerQuickActionEditor({
     super.key,
@@ -23,7 +22,9 @@ class PlayerQuickActionEditor extends StatelessWidget {
     required this.onCommit,
     required this.onCancel,
     required this.onReset,
-    required this.bottomInset,
+    required this.availableSize,
+    required this.landscape,
+    required this.saving,
   });
 
   final List<PlayerAction> all;
@@ -35,7 +36,9 @@ class PlayerQuickActionEditor extends StatelessWidget {
   final VoidCallback onCommit;
   final VoidCallback onCancel;
   final VoidCallback onReset;
-  final double bottomInset;
+  final Size availableSize;
+  final bool landscape;
+  final bool saving;
 
   @override
   Widget build(BuildContext context) {
@@ -57,66 +60,73 @@ class PlayerQuickActionEditor extends StatelessWidget {
         if (!selected.contains(id) && byId[id] != null) byId[id]!,
     ];
     final shown = resolution.actions.map((action) => action.id).toSet();
-    final size = MediaQuery.sizeOf(context);
-    final compact = size.height < 500;
+    final compact = landscape && availableSize.height < 500;
+    final split = compact && availableSize.width >= 520;
+    final bottomInset = landscape
+        ? (availableSize.height >= 300 ? 146.0 : 68.0)
+        : 190.0;
     final height = math.min(
-      math.max(180.0, size.height - bottomInset - 16),
-      size.height * (compact ? .58 : .6),
+      availableSize.height * (compact ? .70 : .6),
+      math.max(0.0, availableSize.height - bottomInset - 8),
     );
-    final editing = compact
+    final fullHeight = height < 144;
+    final panelHeight = fullHeight ? availableSize.height - 8 : height;
+    final overflow = resolution.overflow.map((action) => action.id).toSet();
+    final statuses = {
+      for (final action in ordered)
+        action.id:
+            hints[action.id] ??
+            (shown.contains(action.id)
+                ? '当前显示'
+                : !landscape && action.id == PlayerActionId.lyricPicker
+                ? '当前可在歌词页更换'
+                : overflow.contains(action.id)
+                ? '在「更多」中'
+                : '当前不可用'),
+    };
+
+    void reorder(int oldIndex, int newIndex) {
+      final next = [...draft];
+      final moved = next.removeAt(oldIndex);
+      next.insert(newIndex.clamp(0, next.length), moved);
+      onChanged(next);
+    }
+
+    void remove(PlayerActionId id) => onChanged([...draft]..remove(id));
+    void add(PlayerActionId id) => onChanged([...draft, id]);
+
+    final editing = split
         ? _CompactEditorBody(
             ordered: ordered,
             candidates: candidates,
             hints: hints,
             shown: shown,
+            statuses: statuses,
             player: player,
-            onReorder: (oldIndex, newIndex) {
-              final next = [...draft];
-              final moved = next.removeAt(oldIndex);
-              var insertAt = newIndex;
-              if (insertAt > next.length) {
-                insertAt = next.length;
-              }
-              next.insert(insertAt, moved);
-              onChanged(next);
-            },
-            onRemove: (id) {
-              final next = [...draft]..remove(id);
-              onChanged(next);
-            },
-            onAdd: (id) => onChanged([...draft, id]),
+            onReorder: reorder,
+            onRemove: remove,
+            onAdd: add,
           )
         : _EditorSections(
             ordered: ordered,
             candidates: candidates,
             hints: hints,
             shown: shown,
+            statuses: statuses,
             player: player,
             compact: compact,
-            onReorder: (oldIndex, newIndex) {
-              final next = [...draft];
-              final moved = next.removeAt(oldIndex);
-              var insertAt = newIndex;
-              if (insertAt > next.length) {
-                insertAt = next.length;
-              }
-              next.insert(insertAt, moved);
-              onChanged(next);
-            },
-            onRemove: (id) {
-              final next = [...draft]..remove(id);
-              onChanged(next);
-            },
-            onAdd: (id) => onChanged([...draft, id]),
+            onReorder: reorder,
+            onRemove: remove,
+            onAdd: add,
           );
 
     return Positioned(
       left: compact ? 10 : 12,
       right: compact ? 10 : 12,
-      bottom: bottomInset,
+      bottom: fullHeight ? 4 : bottomInset,
       child: Center(
         child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: height, maxWidth: 760),
+          constraints: BoxConstraints(maxHeight: panelHeight, maxWidth: 760),
           child: Material(
             color: const Color(0xFF14171C),
             elevation: 18,
@@ -139,6 +149,8 @@ class PlayerQuickActionEditor extends StatelessWidget {
                       Expanded(
                         child: Text(
                           '编辑快捷动作',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: Colors.white,
                             fontSize: compact ? 14 : 16,
@@ -146,11 +158,14 @@ class PlayerQuickActionEditor extends StatelessWidget {
                           ),
                         ),
                       ),
-                      TextButton(onPressed: onCancel, child: const Text('取消')),
+                      TextButton(
+                        onPressed: saving ? null : onCancel,
+                        child: const Text('取消'),
+                      ),
                       const SizedBox(width: 4),
                       FilledButton(
-                        onPressed: onCommit,
-                        child: const Text('完成'),
+                        onPressed: saving ? null : onCommit,
+                        child: Text(saving ? '保存中' : '完成'),
                       ),
                     ],
                   ),
@@ -161,26 +176,32 @@ class PlayerQuickActionEditor extends StatelessWidget {
                     children: [
                       Expanded(
                         child: Text(
-                          '控制行预览'
-                          '${resolution.overflow.isEmpty ? '' : ' · 超出项仍在「更多」'}',
+                          !landscape
+                              ? '快捷动作在横屏时显示'
+                              : resolution.show
+                              ? '控制行预览'
+                              : '当前窗口内，快捷动作在「更多」中',
                           style: const TextStyle(
                             color: Colors.white60,
                             fontSize: 12,
                           ),
                         ),
                       ),
-                      Text(
-                        '${shown.length}/${resolution.maxSlots}',
-                        style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 12,
+                      if (resolution.show)
+                        Text(
+                          '${shown.length}/${resolution.maxSlots}',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                          ),
                         ),
-                      ),
                     ],
                   ),
                 ),
                 SizedBox(height: compact ? 4 : 8),
-                Expanded(child: editing),
+                Expanded(
+                  child: IgnorePointer(ignoring: saving, child: editing),
+                ),
                 const Divider(height: 1, color: Colors.white12),
                 Padding(
                   padding: EdgeInsets.symmetric(
@@ -190,7 +211,7 @@ class PlayerQuickActionEditor extends StatelessWidget {
                   child: Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton.icon(
-                      onPressed: onReset,
+                      onPressed: saving ? null : onReset,
                       icon: const Icon(Icons.restart_alt_rounded, size: 18),
                       label: const Text('恢复默认'),
                     ),
@@ -217,15 +238,16 @@ class _SectionTitle extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
         children: [
-          Text(
-            title,
-            style: const TextStyle(
-              color: Colors.white70,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
+          Expanded(
+            child: Text(
+              title,
+              style: const TextStyle(
+                color: Colors.white70,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
             ),
           ),
-          const Spacer(),
           if (trailing != null)
             Text(
               trailing!,
@@ -243,6 +265,7 @@ class _EditorSections extends StatelessWidget {
     required this.candidates,
     required this.hints,
     required this.shown,
+    required this.statuses,
     required this.player,
     required this.compact,
     required this.onReorder,
@@ -254,6 +277,7 @@ class _EditorSections extends StatelessWidget {
   final List<PlayerAction> candidates;
   final Map<PlayerActionId, String> hints;
   final Set<PlayerActionId> shown;
+  final Map<PlayerActionId, String> statuses;
   final PlayerController player;
   final bool compact;
   final void Function(int oldIndex, int newIndex) onReorder;
@@ -279,8 +303,8 @@ class _EditorSections extends StatelessWidget {
           else
             _SelectedActions(
               ordered: ordered,
-              hints: hints,
               shown: shown,
+              statuses: statuses,
               player: player,
               onReorder: onReorder,
               onRemove: onRemove,
@@ -305,6 +329,7 @@ class _CompactEditorBody extends StatelessWidget {
     required this.candidates,
     required this.hints,
     required this.shown,
+    required this.statuses,
     required this.player,
     required this.onReorder,
     required this.onRemove,
@@ -315,6 +340,7 @@ class _CompactEditorBody extends StatelessWidget {
   final List<PlayerAction> candidates;
   final Map<PlayerActionId, String> hints;
   final Set<PlayerActionId> shown;
+  final Map<PlayerActionId, String> statuses;
   final PlayerController player;
   final void Function(int oldIndex, int newIndex) onReorder;
   final ValueChanged<PlayerActionId> onRemove;
@@ -342,8 +368,8 @@ class _CompactEditorBody extends StatelessWidget {
                   else
                     _SelectedActions(
                       ordered: ordered,
-                      hints: hints,
                       shown: shown,
+                      statuses: statuses,
                       player: player,
                       onReorder: onReorder,
                       onRemove: onRemove,
@@ -358,36 +384,31 @@ class _CompactEditorBody extends StatelessWidget {
           flex: 6,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(10, 0, 12, 4),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const _SectionTitle(title: '可添加'),
-                Expanded(
-                  child: SingleChildScrollView(
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        for (final action in candidates)
-                          _CandidateChip(
-                            action: action,
-                            hint: hints[action.id],
-                            onPressed: () => onAdd(action.id),
-                            compact: true,
-                          ),
-                        if (candidates.isEmpty)
-                          const Text(
-                            '全部动作都已加入',
-                            style: TextStyle(
-                              color: Colors.white54,
-                              fontSize: 12,
-                            ),
-                          ),
-                      ],
-                    ),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const _SectionTitle(title: '可添加'),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final action in candidates)
+                        _CandidateChip(
+                          action: action,
+                          hint: hints[action.id],
+                          onPressed: () => onAdd(action.id),
+                          compact: true,
+                        ),
+                      if (candidates.isEmpty)
+                        const Text(
+                          '全部动作都已加入',
+                          style: TextStyle(color: Colors.white54, fontSize: 12),
+                        ),
+                    ],
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -399,16 +420,16 @@ class _CompactEditorBody extends StatelessWidget {
 class _SelectedActions extends StatelessWidget {
   const _SelectedActions({
     required this.ordered,
-    required this.hints,
     required this.shown,
+    required this.statuses,
     required this.player,
     required this.onReorder,
     required this.onRemove,
   });
 
   final List<PlayerAction> ordered;
-  final Map<PlayerActionId, String> hints;
   final Set<PlayerActionId> shown;
+  final Map<PlayerActionId, String> statuses;
   final PlayerController player;
   final void Function(int oldIndex, int newIndex) onReorder;
   final ValueChanged<PlayerActionId> onRemove;
@@ -423,8 +444,7 @@ class _SelectedActions extends StatelessWidget {
       onReorderItem: onReorder,
       itemBuilder: (context, index) {
         final action = ordered[index];
-        final hint = hints[action.id];
-        final dimmed = hint != null || !shown.contains(action.id);
+        final dimmed = !shown.contains(action.id);
         return Container(
           key: ValueKey('draft-${action.id.name}'),
           margin: const EdgeInsets.only(bottom: 4),
@@ -448,12 +468,10 @@ class _SelectedActions extends StatelessWidget {
                 fontSize: 13,
               ),
             ),
-            subtitle: hint == null
-                ? null
-                : Text(
-                    hint,
-                    style: const TextStyle(color: Colors.white38, fontSize: 11),
-                  ),
+            subtitle: Text(
+              statuses[action.id]!,
+              style: const TextStyle(color: Colors.white60, fontSize: 11),
+            ),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -565,13 +583,15 @@ class _CandidateChip extends StatelessWidget {
                   color: hintText == null ? Colors.white : Colors.white54,
                 ),
                 SizedBox(width: compact ? 4 : 5),
-                Text(
-                  hintText == null
-                      ? action.label
-                      : '${action.label} · $hintText',
-                  style: TextStyle(
-                    color: hintText == null ? Colors.white : Colors.white54,
-                    fontSize: compact ? 11 : 12,
+                Flexible(
+                  child: Text(
+                    hintText == null
+                        ? action.label
+                        : '${action.label} · $hintText',
+                    style: TextStyle(
+                      color: hintText == null ? Colors.white : Colors.white54,
+                      fontSize: compact ? 11 : 12,
+                    ),
                   ),
                 ),
               ],
