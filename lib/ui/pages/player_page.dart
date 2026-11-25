@@ -1150,8 +1150,8 @@ class _LandscapeRightPanel extends StatelessWidget {
                 compact: compact || veryTight,
               ),
             ),
-            // 歌词与进度条之间只保留约一行歌词的间隔。
-            SizedBox(height: veryTight ? 10 : (compact ? 32 : 44)),
+            // 在歌词视口和进度区之间保留短间距。
+            SizedBox(height: veryTight ? 8 : (compact ? 10 : 14)),
             _Progress(player: player, bright: true, compact: true),
             SizedBox(height: veryTight ? 0 : 4),
             _Controls(
@@ -1182,12 +1182,14 @@ class _LandscapeLyricPanel extends StatefulWidget {
 class _LandscapeLyricPanelState extends State<_LandscapeLyricPanel>
     with SingleTickerProviderStateMixin {
   late final Ticker _ticker;
-  Duration _position = Duration.zero;
+  final _position = ValueNotifier(Duration.zero);
+  int _activeIndex = -1;
 
   @override
   void initState() {
     super.initState();
-    _position = widget.player.smoothPosition;
+    _position.value = widget.player.smoothPosition;
+    _activeIndex = _activeLyricIndexFor(widget.player.lyrics, _position.value);
     widget.player.positionListenable.addListener(_handlePositionChanged);
     _ticker = createTicker(_onTick);
     _syncTicker();
@@ -1202,27 +1204,31 @@ class _LandscapeLyricPanelState extends State<_LandscapeLyricPanel>
       );
       widget.player.positionListenable.addListener(_handlePositionChanged);
     }
-    _position = widget.player.smoothPosition;
+    _position.value = widget.player.smoothPosition;
+    _activeIndex = _activeLyricIndexFor(widget.player.lyrics, _position.value);
     _syncTicker();
   }
 
   void _handlePositionChanged() {
-    if (!mounted || !widget.player.isScrubbing) return;
-    setState(() => _position = widget.player.positionListenable.value);
+    final player = widget.player;
+    _updatePosition(
+      player.isScrubbing
+          ? player.positionListenable.value
+          : player.smoothPosition,
+    );
   }
 
   @override
   void dispose() {
     widget.player.positionListenable.removeListener(_handlePositionChanged);
     _ticker.dispose();
+    _position.dispose();
     super.dispose();
   }
 
   void _syncTicker() {
     final shouldTick =
-        widget.player.isPlaying &&
-        widget.player.lyrics.isNotEmpty &&
-        !widget.player.isScrubbing;
+        widget.player.isPlaying && widget.player.lyrics.isNotEmpty;
     if (shouldTick && !_ticker.isActive) {
       _ticker.start();
     } else if (!shouldTick && _ticker.isActive) {
@@ -1231,22 +1237,30 @@ class _LandscapeLyricPanelState extends State<_LandscapeLyricPanel>
   }
 
   void _onTick(Duration elapsed) {
-    if (!mounted || widget.player.isScrubbing) {
-      return;
+    if (!widget.player.isScrubbing) {
+      _updatePosition(widget.player.smoothPosition);
     }
-    setState(() => _position = widget.player.smoothPosition);
+  }
+
+  void _updatePosition(Duration position) {
+    _position.value = position;
+    final index = _activeLyricIndexFor(widget.player.lyrics, position);
+    if (index != _activeIndex) {
+      setState(() => _activeIndex = index);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final player = widget.player;
-    final lyrics = widget.player.lyrics;
+    final lyrics = player.lyrics;
+    final theme = Theme.of(context).textTheme;
     if (lyrics.isEmpty) {
       return Align(
         alignment: Alignment.centerLeft,
         child: Text(
           player.isLoadingLyrics ? '歌词加载中...' : '暂无歌词',
-          style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+          style: theme.headlineSmall?.copyWith(
             color: Colors.white.withValues(alpha: .82),
             fontWeight: FontWeight.w900,
           ),
@@ -1254,121 +1268,184 @@ class _LandscapeLyricPanelState extends State<_LandscapeLyricPanel>
       );
     }
 
-    final activeIndex = _activeLyricIndexFor(
-      lyrics,
-      _position,
-    ).clamp(0, lyrics.length - 1);
+    final activeIndex = _activeIndex.clamp(0, lyrics.length - 1);
+    final line = lyrics[activeIndex];
+    final displayMode = player.lyricDisplayMode;
+    final secondary = _secondaryLyricText(line, displayMode);
+    final activeStyle = theme.headlineMedium!.copyWith(
+      color: Colors.white,
+      fontSize: widget.compact ? 26 : 34,
+      height: 1.18,
+      fontWeight: FontWeight.w900,
+    );
+    final inactiveStyle = theme.titleLarge!.copyWith(
+      color: Colors.white.withValues(alpha: .34 * .72),
+      fontSize: widget.compact ? 18 : 24,
+      height: 1.18,
+      fontWeight: FontWeight.w800,
+    );
+    final secondaryStyle = theme.titleMedium!.copyWith(
+      color: Colors.white.withValues(alpha: .54),
+      fontSize: widget.compact ? 13 : null,
+      fontWeight: FontWeight.w700,
+    );
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    const secondaryGap = 6.0;
+    final lineGap = widget.compact ? 8.0 : 14.0;
+    final contextExtent =
+        _lineHeight(inactiveStyle, direction, scaler) + lineGap;
+
     return LayoutBuilder(
       builder: (context, constraints) {
-        // 根据实际高度展示能容纳的上下文，而不是固定限制为 5 行。
-        final lineCount = widget.compact
-            ? 3
-            : (constraints.maxHeight / 58).floor().clamp(5, 11);
-        final before = lineCount ~/ 2;
-        final after = lineCount - before - 1;
-        final offsets = [
-          for (var offset = -before; offset <= after; offset++) offset,
-        ];
+        final height = constraints.maxHeight;
+        if (height <= 0 || constraints.maxWidth <= 0) {
+          return const SizedBox.shrink();
+        }
+        final primaryPainter = TextPainter(
+          text: TextSpan(text: line.text, style: activeStyle),
+          textDirection: direction,
+          textScaler: scaler,
+        )..layout(maxWidth: constraints.maxWidth);
+        final primaryHeight = primaryPainter.height;
+        primaryPainter.dispose();
+        final contextCount = math.min(12, (height / contextExtent).ceil());
         return ClipRect(
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: SizedBox(
-                width: constraints.maxWidth,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    for (final offset in offsets)
-                      if (activeIndex + offset >= 0 &&
-                          activeIndex + offset < lyrics.length)
-                        _LandscapeLyricLine(
-                          line: lyrics[activeIndex + offset],
-                          position: _position,
-                          active: offset == 0,
-                          compact: widget.compact,
-                        ),
-                  ],
+          child: CustomMultiChildLayout(
+            delegate: _LandscapeLyricLayout(
+              primaryHeight: primaryHeight,
+              lineGap: lineGap,
+              contextCount: contextCount,
+            ),
+            children: [
+              for (var offset = -contextCount; offset <= contextCount; offset++)
+                if (offset != 0 &&
+                    activeIndex + offset >= 0 &&
+                    activeIndex + offset < lyrics.length)
+                  LayoutId(
+                    id: offset,
+                    child: Text(
+                      lyrics[activeIndex + offset].text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: inactiveStyle,
+                    ),
+                  ),
+              LayoutId(
+                id: 0,
+                child: SingleChildScrollView(
+                  key: ObjectKey(line),
+                  primary: false,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _LyricText(
+                        line: line,
+                        active: true,
+                        position: Duration.zero,
+                        positionListenable: _position,
+                        styleOverride: activeStyle,
+                      ),
+                      if (secondary != null && secondary.isNotEmpty) ...[
+                        const SizedBox(height: secondaryGap),
+                        Text(secondary, style: secondaryStyle),
+                      ],
+                    ],
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
         );
       },
     );
   }
+
+  double _lineHeight(
+    TextStyle style,
+    TextDirection direction,
+    TextScaler scaler,
+  ) {
+    final painter = TextPainter(
+      text: TextSpan(text: ' ', style: style),
+      textDirection: direction,
+      textScaler: scaler,
+    );
+    final height = painter.preferredLineHeight;
+    painter.dispose();
+    return height;
+  }
 }
 
-class _LandscapeLyricLine extends StatelessWidget {
-  const _LandscapeLyricLine({
-    required this.line,
-    required this.position,
-    required this.active,
-    required this.compact,
+class _LandscapeLyricLayout extends MultiChildLayoutDelegate {
+  _LandscapeLyricLayout({
+    required this.primaryHeight,
+    required this.lineGap,
+    required this.contextCount,
   });
 
-  final LyricLine line;
-  final Duration position;
-  final bool active;
-  final bool compact;
+  final double primaryHeight;
+  final double lineGap;
+  final int contextCount;
 
   @override
-  Widget build(BuildContext context) {
-    final activeStyle = Theme.of(context).textTheme.headlineMedium!.copyWith(
-      color: Colors.white,
-      fontSize: compact ? 26 : 34,
-      height: 1.18,
-      fontWeight: FontWeight.w900,
-    );
-    final inactiveStyle = Theme.of(context).textTheme.titleLarge!.copyWith(
-      color: Colors.white.withValues(alpha: .34),
-      fontSize: compact ? 18 : 24,
-      height: 1.18,
-      fontWeight: FontWeight.w800,
-    );
+  void performLayout(Size size) {
+    // Reserve more space above the progress bar on taller landscape layouts.
+    final extraBottomInset = ((size.height - 220) * .06).clamp(0.0, 16.0);
+    final bottomInset = 8 + extraBottomInset;
+    final bottom = math.max(0.0, size.height - bottomInset);
+    final rowConstraints = BoxConstraints.tightFor(width: size.width);
+    final active = layoutChild(0, rowConstraints.copyWith(maxHeight: bottom));
+    // Center the highlighted lyric itself. Its secondary line sits below it
+    // and only affects its position when the group would run out of room.
+    final centeredTop = (size.height - primaryHeight) / 2;
+    final activeTop = centeredTop.clamp(0.0, bottom - active.height);
+    positionChild(0, Offset(0, activeTop));
 
-    return Padding(
-      padding: EdgeInsets.symmetric(vertical: compact ? 5 : 8),
-      child: AnimatedOpacity(
-        duration: const Duration(milliseconds: 220),
-        opacity: active ? 1 : .72,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            active
-                ? _LyricText(
-                    line: line,
-                    active: true,
-                    position: position,
-                    styleOverride: activeStyle,
-                  )
-                : Text(
-                    line.text,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: inactiveStyle,
-                  ),
-            if (active &&
-                !compact &&
-                line.translation != null &&
-                line.translation!.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                line.translation!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  color: Colors.white.withValues(alpha: .54),
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
+    var top = activeTop;
+    for (var distance = 1; distance <= contextCount; distance++) {
+      if (hasChild(-distance)) {
+        final row = layoutChild(-distance, rowConstraints);
+        top -= lineGap + row.height;
+        positionChild(-distance, Offset(0, top >= 0 ? top : -row.height));
+      }
+    }
+
+    final spaceBelow = bottom - activeTop - active.height;
+    const minimumGap = 8.0;
+    final followingRows = <double>[];
+    var textHeight = 0.0;
+    for (var distance = 1; hasChild(distance); distance++) {
+      final row = layoutChild(distance, rowConstraints);
+      final requiredHeight = textHeight + row.height + minimumGap * distance;
+      if (distance == followingRows.length + 1 &&
+          requiredHeight <= spaceBelow) {
+        followingRows.add(row.height);
+        textHeight += row.height;
+      } else {
+        positionChild(distance, Offset(0, size.height));
+      }
+    }
+    if (followingRows.isEmpty) return;
+
+    // Tighten the following gaps when that fits another full context line.
+    final followingGap = math.min(
+      lineGap,
+      (spaceBelow - textHeight) / followingRows.length,
     );
+    var lowerEdge = activeTop + active.height;
+    for (var i = 0; i < followingRows.length; i++) {
+      lowerEdge += followingGap;
+      positionChild(i + 1, Offset(0, lowerEdge));
+      lowerEdge += followingRows[i];
+    }
+  }
+
+  @override
+  bool shouldRelayout(_LandscapeLyricLayout oldDelegate) {
+    return primaryHeight != oldDelegate.primaryHeight ||
+        lineGap != oldDelegate.lineGap ||
+        contextCount != oldDelegate.contextCount;
   }
 }
 
