@@ -35,11 +35,13 @@ class ApiClient {
     String path,
     Map<String, Object?> query, {
     bool Function()? acceptSession,
+    bool preserveEnvelope = false,
   }) => _sendWithRetry(
     () => _client.get(AppConfig.apiUri(path, query), headers: _headers),
     maxRetries: 0,
     allowRetry: false,
     acceptSession: acceptSession,
+    preserveEnvelope: preserveEnvelope,
   );
 
   Future<dynamic> post(
@@ -49,6 +51,7 @@ class ApiClient {
     bool allowRetry = false,
     bool preserveEnvelope = false,
     bool updateSession = true,
+    bool Function()? acceptSession,
   }) {
     return _sendWithRetry(
       () => _client.post(
@@ -59,6 +62,7 @@ class ApiClient {
       allowRetry: allowRetry,
       preserveEnvelope: preserveEnvelope,
       updateSession: updateSession,
+      acceptSession: acceptSession,
     );
   }
 

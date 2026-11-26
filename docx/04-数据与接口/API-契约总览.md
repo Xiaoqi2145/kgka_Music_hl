@@ -260,6 +260,17 @@ static Uri apiUri(String path, [Map<String, Object?> query = const {}]) {
 | `_lyricByFormat` | `:750` | GET | `/lyric` | `List<LyricLine>` | 私有；`decode: true` |
 | `parseLyrics`（顶层函数） | `:825` | — | — | `List<LyricLine>` | KRC/LRC 解析 + 翻译/音译合并 |
 
+### 可选的云歌单排序接口
+
+| 操作 | 接口与契约 |
+| --- | --- |
+| 读取 | `GET /playlist/track/all/new` 使用账号歌单的 `listid`、`type=0`、`page`、`pagesize` 和防缓存的 `timestamp`。保留响应外层的业务状态，读取 `list_ver` 与原始 `fileid`、`sort`。 |
+| 写入 | 优先 `POST /playlist/tracks/sort`，JSON 包含 `listid`、`list_ver`、`type=0` 与完整的 `data`，例如 `95\|0,81\|1`。排序请求由兼容网关转发至酷狗云歌单。 |
+| EchoMusic 兼容路径 | POST 返回 405 或明确的路由缺失 404 时，尝试同路径 GET 查询参数。客户端限制编码后的 GET URL 为 7500 字符，给代理请求行留出余量。 |
+| 成功与重试 | `status=1` 表示写入已受理。客户端通过新请求回读完整顺序，确认后才显示成功。超时或断线时先回读。 |
+
+2026-11-26 实测确认，当前 Music API 未提供云歌单排序写入服务。默认网关的 `/playlist/tracks/sort` 对无登录 GET 和空请求体 POST 均返回 HTTP 404。上表记录客户端支持的网关扩展。部署兼容路由后再验证登录写入及跨客户端回读。详见[歌曲手动排序与酷狗同步实现方案](../07-推进计划/歌曲手动排序与酷狗同步实现方案.md)。
+
 ---
 
 ## 9. 端点覆盖情况

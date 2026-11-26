@@ -18,6 +18,9 @@ class PlaylistCacheKeys {
   static String fullSongs(PlaylistSummary playlist) =>
       '${page(playlist)}$fullSongsCacheSuffix';
 
+  static String cloudOrder(String userId, String listId) =>
+      'cache_playlist_order_${userId}_$listId';
+
   /// Every legacy identifier that may have produced a cache key for a playlist.
   static Iterable<String> invalidationKeys(PlaylistSummary playlist) {
     final ids = <String>{

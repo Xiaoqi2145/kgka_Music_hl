@@ -10,6 +10,7 @@ import '../../models/music_models.dart';
 import '../../services/cache_service.dart';
 import '../../services/music_api.dart';
 import '../../services/playlist_cache_keys.dart';
+import '../../services/playlist_ordering.dart';
 import '../widgets/artwork.dart';
 import '../widgets/listenable_selector.dart';
 import '../widgets/skeleton_box.dart';
@@ -21,6 +22,7 @@ import '../widgets/song_action_sheets.dart';
 import '../widgets/toast.dart';
 import '../adaptive_layout.dart';
 import 'artist_detail_page.dart';
+import 'playlist_order_page.dart';
 
 /// 打开歌单详情：竖屏使用整页，横屏从右侧以悬浮面板展开。
 void openPlaylistDetail({
@@ -148,6 +150,8 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   int _queueLoadGeneration = 0;
   late int _observedCacheClearGeneration;
   int _cacheEpoch = 0;
+  bool _editingCloudOrder = false;
+  bool _cloudOrderInvalidated = false;
   String _searchQuery = '';
   _SongSortMode _sortMode = _SongSortMode.defaultOrder;
   int _songsVersion = 0;
@@ -166,20 +170,23 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   }
 
   Future<void> _showSortSheet(BuildContext context) async {
-    final selected = await showModalBottomSheet<_SongSortMode>(
+    const manualOrder = 'manual';
+    final selected = await showModalBottomSheet<Object>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       backgroundColor: Theme.of(context).colorScheme.surface,
       builder: (sheetContext) {
         final colorScheme = Theme.of(sheetContext).colorScheme;
-        final options = [
+        final options = <(Object, String)>[
           (_SongSortMode.defaultOrder, '默认排序'),
           (_SongSortMode.byTitle, '按歌名'),
           (_SongSortMode.byArtist, '按歌手'),
           (_SongSortMode.byAlbum, '按专辑'),
+          if (_playlistOrderTarget != null) (manualOrder, '调整歌曲顺序'),
         ];
         return SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -223,8 +230,88 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         );
       },
     );
-    if (selected != null && selected != _sortMode) {
+    if (!mounted) return;
+    if (selected == manualOrder) {
+      await _openPlaylistOrder();
+    } else if (selected is _SongSortMode && selected != _sortMode) {
       setState(() => _sortMode = selected);
+    }
+  }
+
+  PlaylistOrderTarget? get _playlistOrderTarget =>
+      widget.auth.playlistOrderTarget(widget.playlist) ??
+      widget.auth.playlistOrderTarget(_currentPlaylist);
+
+  Future<void> _openPlaylistOrder() async {
+    final target = _playlistOrderTarget;
+    if (target == null || _editingCloudOrder) return;
+    final playlist = _libraryPlaylist;
+    _editingCloudOrder = true;
+    try {
+      final result = await Navigator.of(context, rootNavigator: true)
+          .push<PlaylistOrderSnapshot>(
+            MaterialPageRoute(
+              builder: (_) => PlaylistOrderPage(
+                title: playlist.title,
+                load: (isActive) =>
+                    widget.auth.loadPlaylistOrder(target, isActive: isActive),
+                save: (snapshot, draft, isActive, pending) =>
+                    widget.auth.savePlaylistOrder(
+                      playlist,
+                      snapshot,
+                      draft,
+                      isActive: isActive,
+                      pending: pending,
+                    ),
+              ),
+            ),
+          );
+      if (mounted &&
+          result != null &&
+          widget.auth.isPlaylistOrderCurrent(result.target)) {
+        _applyCloudOrder(result.songs, showDefaultOrder: true);
+        _cloudOrderInvalidated = false;
+        Toast.success('顺序已保存到酷狗');
+      }
+    } finally {
+      _editingCloudOrder = false;
+      if (mounted && _cloudOrderInvalidated) {
+        _cloudOrderInvalidated = false;
+        unawaited(_loadInitial());
+      }
+    }
+  }
+
+  void _applyCloudOrder(List<Song> songs, {bool showDefaultOrder = false}) {
+    _invalidateLoading();
+    setState(() {
+      if (showDefaultOrder) _sortMode = _SongSortMode.defaultOrder;
+      _songs
+        ..clear()
+        ..addAll(songs);
+      _songsVersion++;
+      _allSongsLoaded = true;
+      _hasMore = false;
+      _isInitialLoading = false;
+      _errorMessage = null;
+    });
+  }
+
+  void _handlePlaylistOrderChange() {
+    final change = widget.auth.playlistOrderChanges.value;
+    final target = _playlistOrderTarget;
+    if (change == null ||
+        target == null ||
+        change.userId != target.userId ||
+        change.listId != target.listId) {
+      return;
+    }
+    if (_editingCloudOrder) {
+      _invalidateLoading();
+      _hasMore = false;
+      _cloudOrderInvalidated = true;
+    } else {
+      unawaited(_loadInitial());
     }
   }
 
@@ -235,6 +322,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     super.initState();
     _observedCacheClearGeneration = widget.cache.clearGeneration;
     widget.cache.addListener(_handleCacheChange);
+    widget.auth.playlistOrderChanges.addListener(_handlePlaylistOrderChange);
     _scrollController.addListener(_maybeLoadMore);
     _loadInitial();
   }
@@ -244,6 +332,10 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     if (generation == _observedCacheClearGeneration) return;
     _observedCacheClearGeneration = generation;
     if (!mounted) return;
+    _loadInitial();
+  }
+
+  void _invalidateLoading() {
     _cacheEpoch++;
     _queueLoadGeneration++;
     _fullSongsFuture = null;
@@ -252,7 +344,6 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     _isLoadingMore = false;
     _loadMoreError = null;
     _filteredSongsVersion = -1;
-    _loadInitial();
   }
 
   @override
@@ -260,6 +351,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     _queueLoadGeneration++;
     _cacheEpoch++;
     widget.cache.removeListener(_handleCacheChange);
+    widget.auth.playlistOrderChanges.removeListener(_handlePlaylistOrderChange);
     _scrollController
       ..removeListener(_maybeLoadMore)
       ..dispose();
@@ -420,7 +512,9 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
           );
         }
         if (!isCurrent()) {
-          if (mounted) setState(() => _isLoadingAllSongs = false);
+          if (mounted && epoch == _cacheEpoch) {
+            setState(() => _isLoadingAllSongs = false);
+          }
           return allSongs;
         }
         await widget.cache.write(fullCacheKey, {
@@ -428,7 +522,9 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         });
       }
       if (!isCurrent()) {
-        if (mounted) setState(() => _isLoadingAllSongs = false);
+        if (mounted && epoch == _cacheEpoch) {
+          setState(() => _isLoadingAllSongs = false);
+        }
         return allSongs;
       }
       applySongs(allSongs);
@@ -438,7 +534,9 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         applySongs(cachedSongs);
         return cachedSongs;
       }
-      if (mounted) setState(() => _isLoadingAllSongs = false);
+      if (mounted && epoch == _cacheEpoch) {
+        setState(() => _isLoadingAllSongs = false);
+      }
       return List<Song>.of(_songs);
     }
   }
@@ -491,6 +589,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   }
 
   Future<void> _loadInitial() async {
+    _invalidateLoading();
     final epoch = _cacheEpoch;
     bool isCurrent() => mounted && !_disposedForCacheEpoch(epoch);
 
@@ -505,6 +604,51 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
       _songs.clear();
       _songsVersion++;
     });
+
+    final orderTarget = _playlistOrderTarget;
+    if (orderTarget != null) {
+      List<Song>? cached;
+      try {
+        cached = await widget.auth.readCachedPlaylistOrder(orderTarget);
+      } on Exception catch (error) {
+        debugPrint('无法读取歌单顺序缓存：$error');
+      }
+      final cachedOrder = cached;
+      if (!isCurrent()) return;
+      if (cachedOrder != null &&
+          widget.auth.isPlaylistOrderCurrent(orderTarget)) {
+        setState(() {
+          _info = _libraryPlaylist;
+          _songs.addAll(cachedOrder);
+          _songsVersion++;
+          _allSongsLoaded = true;
+          _hasMore = false;
+          _isInitialLoading = false;
+        });
+      }
+      try {
+        final cloudOrder = await widget.auth.refreshPlaylistOrder(
+          orderTarget,
+          isActive: isCurrent,
+        );
+        if (!isCurrent()) return;
+        if (!widget.auth.isPlaylistOrderCurrent(orderTarget)) {
+          unawaited(_loadInitial());
+          return;
+        }
+        _info = _libraryPlaylist;
+        _applyCloudOrder(cloudOrder.songs);
+        return;
+      } on Exception {
+        if (!isCurrent()) return;
+        if (!widget.auth.isPlaylistOrderCurrent(orderTarget)) {
+          unawaited(_loadInitial());
+          return;
+        }
+        if (cachedOrder != null) return;
+        // Older gateways still support the ordinary playlist detail.
+      }
+    }
 
     final cacheKey = PlaylistCacheKeys.page(widget.playlist);
 
@@ -626,7 +770,10 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   bool _disposedForCacheEpoch(int epoch) => epoch != _cacheEpoch;
 
   void _maybeLoadMore() {
-    if (!_scrollController.hasClients || !_hasMore || _isLoadingMore) {
+    if (!_scrollController.hasClients ||
+        !_hasMore ||
+        _isInitialLoading ||
+        _isLoadingMore) {
       return;
     }
 

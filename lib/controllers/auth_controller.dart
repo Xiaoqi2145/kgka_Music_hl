@@ -9,6 +9,8 @@ import '../models/music_models.dart';
 import '../services/cache_service.dart';
 import '../services/music_api.dart';
 import '../services/playlist_cache_keys.dart';
+import '../services/playlist_mutation_serializer.dart';
+import '../services/playlist_ordering.dart';
 import '../services/vip_background_task.dart';
 
 class AuthController extends ChangeNotifier {
@@ -24,6 +26,10 @@ class AuthController extends ChangeNotifier {
   final MusicApi _api;
   final CacheService _cacheService;
   late final VipBackgroundTask _vipBackgroundTask = VipBackgroundTask(_api);
+  late final _playlistOrdering = PlaylistOrdering(_api);
+  final _playlistMutations = <String, PlaylistMutationSerializer>{};
+  final playlistOrderChanges =
+      ValueNotifier<({String userId, String listId, int revision})?>(null);
 
   bool isRestoring = true;
   bool isLoading = false;
@@ -51,29 +57,30 @@ class AuthController extends ChangeNotifier {
     final playlist = likedPlaylist;
     if (playlist == null) return;
 
-    final liked = _likedHashes.contains(song.hash);
-    final targetListId = playlist.listId?.isNotEmpty == true
-        ? playlist.listId!
-        : playlist.id;
-    try {
+    final listId = _playlistListId(playlist);
+    if (listId == null) return;
+    await _serializePlaylistMutation(listId, () async {
+      final liked = _likedHashes.contains(song.hash);
       if (liked) {
-        await _api.removeFromPlaylist(targetListId, song);
+        await _api.removeFromPlaylist(listId, song);
         _likedHashes.remove(song.hash);
       } else {
-        await _api.addToPlaylist(targetListId, song);
+        await _api.addToPlaylist(listId, song);
         _likedHashes.add(song.hash);
       }
-      await _persistLikedHashes();
+      await _invalidatePlaylistCache(playlist);
+      try {
+        await _persistLikedHashes();
+      } catch (_) {
+        if (liked) {
+          _likedHashes.add(song.hash);
+        } else {
+          _likedHashes.remove(song.hash);
+        }
+        rethrow;
+      }
       notifyListeners();
-    } catch (error) {
-      // Revert on failure
-      if (liked) {
-        _likedHashes.add(song.hash);
-      } else {
-        _likedHashes.remove(song.hash);
-      }
-      rethrow;
-    }
+    });
   }
 
   PlaylistSummary? get likedPlaylist {
@@ -131,6 +138,168 @@ class AuthController extends ChangeNotifier {
     return item.isCreatedPlaylist;
   }
 
+  PlaylistOrderTarget? playlistOrderTarget(PlaylistSummary playlist) {
+    final userId = session?.userId;
+    final item = findUserPlaylist(playlist);
+    final listId = item?.listId?.trim();
+    if (!isLoggedIn ||
+        userId == null ||
+        userId.isEmpty ||
+        item == null ||
+        (item.currentUserId != null && item.currentUserId != userId) ||
+        item.isCollectedAlbum ||
+        item.type == 1 ||
+        !(item.isDefault == 2 || item.isCreatedPlaylist) ||
+        listId == null ||
+        !RegExp(r'^[1-9][0-9]*$').hasMatch(listId)) {
+      return null;
+    }
+    return (
+      userId: userId,
+      listId: listId,
+      apiBase: AppConfig.effectiveBaseUrl,
+      sourceRevision: AppConfig.apiSourceRevision.value,
+      accountRevision: _api.accountRevision,
+    );
+  }
+
+  bool _disposed = false;
+
+  bool isPlaylistOrderCurrent(PlaylistOrderTarget target) =>
+      !_disposed &&
+      isLoggedIn &&
+      session?.userId == target.userId &&
+      AppConfig.apiSourceRevision.value == target.sourceRevision &&
+      _api.accountRevision == target.accountRevision &&
+      playlists.any(
+        (playlist) =>
+            playlist.listId?.trim() == target.listId &&
+            playlistOrderTarget(playlist) == target,
+      );
+
+  Future<PlaylistOrderSnapshot> loadPlaylistOrder(
+    PlaylistOrderTarget target, {
+    required bool Function() isActive,
+  }) => _playlistOrdering.load(
+    target,
+    isCurrent: () => isActive() && isPlaylistOrderCurrent(target),
+  );
+
+  Future<List<Song>?> readCachedPlaylistOrder(
+    PlaylistOrderTarget target,
+  ) async {
+    final cached = await _cacheService.read(
+      PlaylistCacheKeys.cloudOrder(target.userId, target.listId),
+      decode: (json) => json,
+    );
+    final data = cached?.data;
+    if (data == null ||
+        data['apiBase'] != target.apiBase ||
+        !isPlaylistOrderCurrent(target)) {
+      return null;
+    }
+    final songs = data['songs'];
+    return songs is List
+        ? songs.whereType<Map<String, dynamic>>().map(Song.fromCache).toList()
+        : null;
+  }
+
+  Future<PlaylistOrderSnapshot> refreshPlaylistOrder(
+    PlaylistOrderTarget target, {
+    required bool Function() isActive,
+  }) => _playlistSerializer(target.listId).run(() async {
+    final result = await loadPlaylistOrder(target, isActive: isActive);
+    if (isActive() && isPlaylistOrderCurrent(target)) {
+      await _cachePlaylistOrder(result);
+    }
+    return result;
+  });
+
+  Future<PlaylistOrderSnapshot> savePlaylistOrder(
+    PlaylistSummary playlist,
+    PlaylistOrderSnapshot original,
+    List<String> draft, {
+    required bool Function() isActive,
+    PlaylistOrderPending? pending,
+  }) {
+    final target = original.target;
+    final item = findUserPlaylist(playlist) ?? playlist;
+    return _playlistSerializer(target.listId).run(() async {
+      bool isCurrent() => isActive() && isPlaylistOrderCurrent(target);
+      final result = pending == null
+          ? await _playlistOrdering.save(
+              original,
+              draft,
+              isCurrent: isCurrent,
+              invalidate: () async {
+                if (isPlaylistOrderCurrent(target)) {
+                  playlistOrderChanges.value = (
+                    userId: target.userId,
+                    listId: target.listId,
+                    revision: (playlistOrderChanges.value?.revision ?? 0) + 1,
+                  );
+                }
+                await _invalidatePlaylistCache(
+                  item,
+                  orderOwner: (target.userId, target.listId),
+                );
+              },
+            )
+          : await _playlistOrdering.confirm(
+              original,
+              draft,
+              accepted: pending.accepted,
+              isCurrent: isCurrent,
+            );
+      if (isCurrent()) await _cachePlaylistOrder(result);
+      return result;
+    });
+  }
+
+  Future<void> _cachePlaylistOrder(PlaylistOrderSnapshot snapshot) async {
+    final target = snapshot.target;
+    try {
+      await _cacheService
+          .write(PlaylistCacheKeys.cloudOrder(target.userId, target.listId), {
+            'apiBase': target.apiBase,
+            'songs': snapshot.songs.map((song) => song.toCache()).toList(),
+          });
+    } catch (error) {
+      debugPrint('无法缓存歌单顺序：$error');
+    }
+  }
+
+  PlaylistMutationSerializer _playlistSerializer(String listId) =>
+      _playlistMutations.putIfAbsent(
+        listId.trim(),
+        PlaylistMutationSerializer.new,
+      );
+
+  Future<void> _serializePlaylistMutation(
+    String listId,
+    Future<void> Function() action,
+  ) {
+    final userId = session?.userId;
+    final account = _api.accountRevision;
+    final source = AppConfig.apiSourceRevision.value;
+    return _playlistSerializer(listId).run(() async {
+      if (_disposed ||
+          session?.userId != userId ||
+          _api.accountRevision != account ||
+          AppConfig.apiSourceRevision.value != source) {
+        throw const PlaylistOrderException('账号或音乐接口已变化，请重试');
+      }
+      await action();
+    });
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    playlistOrderChanges.dispose();
+    super.dispose();
+  }
+
   Future<void> createPlaylist(String name, {bool private = false}) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return;
@@ -154,27 +323,31 @@ class AuthController extends ChangeNotifier {
     final target = findUserPlaylist(playlist) ?? playlist;
     final listId = _playlistListId(target);
     if (listId == null) return;
-    await _run(() async {
-      await _api.deletePlaylist(listId);
-      await _invalidatePlaylistCache(target);
-      playlists = await _loadUserPlaylistsWithCache();
-      await _syncLikedSongs();
-    });
+    await _run(
+      () => _serializePlaylistMutation(listId, () async {
+        await _api.deletePlaylist(listId);
+        await _invalidatePlaylistCache(target);
+        playlists = await _loadUserPlaylistsWithCache();
+        await _syncLikedSongs();
+      }),
+    );
   }
 
   Future<void> addSongToPlaylist(PlaylistSummary playlist, Song song) async {
     final target = findUserPlaylist(playlist) ?? playlist;
     final listId = _playlistListId(target);
     if (listId == null) return;
-    await _run(() async {
-      await _api.addToPlaylist(listId, song);
-      await _invalidatePlaylistCache(target);
-      playlists = await _loadUserPlaylistsWithCache();
-      if (target.isLikedPlaylist) {
-        _likedHashes.add(song.hash);
-        await _persistLikedHashes();
-      }
-    });
+    await _run(
+      () => _serializePlaylistMutation(listId, () async {
+        await _api.addToPlaylist(listId, song);
+        await _invalidatePlaylistCache(target);
+        playlists = await _loadUserPlaylistsWithCache();
+        if (target.isLikedPlaylist) {
+          _likedHashes.add(song.hash);
+          await _persistLikedHashes();
+        }
+      }),
+    );
   }
 
   Future<void> removeSongFromPlaylist(
@@ -184,15 +357,17 @@ class AuthController extends ChangeNotifier {
     final target = findUserPlaylist(playlist) ?? playlist;
     final listId = _playlistListId(target);
     if (listId == null) return;
-    await _run(() async {
-      await _api.removeFromPlaylist(listId, song);
-      await _invalidatePlaylistCache(target);
-      playlists = await _loadUserPlaylistsWithCache();
-      if (target.isLikedPlaylist) {
-        _likedHashes.remove(song.hash);
-        await _persistLikedHashes();
-      }
-    });
+    await _run(
+      () => _serializePlaylistMutation(listId, () async {
+        await _api.removeFromPlaylist(listId, song);
+        await _invalidatePlaylistCache(target);
+        playlists = await _loadUserPlaylistsWithCache();
+        if (target.isLikedPlaylist) {
+          _likedHashes.remove(song.hash);
+          await _persistLikedHashes();
+        }
+      }),
+    );
   }
 
   Future<void> restore() async {
@@ -447,8 +622,18 @@ class AuthController extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> _invalidatePlaylistCache(PlaylistSummary playlist) async {
-    for (final key in PlaylistCacheKeys.invalidationKeys(playlist)) {
+  Future<void> _invalidatePlaylistCache(
+    PlaylistSummary playlist, {
+    (String, String)? orderOwner,
+  }) async {
+    final userId = orderOwner?.$1 ?? session?.userId;
+    final listId = orderOwner?.$2 ?? playlist.listId?.trim();
+    final keys = {
+      ...PlaylistCacheKeys.invalidationKeys(playlist),
+      if (userId != null && listId != null)
+        PlaylistCacheKeys.cloudOrder(userId, listId),
+    };
+    for (final key in keys) {
       try {
         await _cacheService.remove(key);
       } catch (_) {

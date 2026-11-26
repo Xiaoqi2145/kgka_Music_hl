@@ -24,13 +24,15 @@ class MusicApi {
     return _client.getOnce(
       '/personal/fm',
       query,
-      acceptSession: () => personalFmAccountRevision.value == account &&
+      acceptSession: () =>
+          personalFmAccountRevision.value == account &&
           AppConfig.apiSourceRevision.value == source,
     );
   }
 
   /// 暴露 ApiClient 当前持有的后端 session key（由响应 header 自动保存）。
   String? get clientSessionId => _client.sessionId;
+  int get accountRevision => personalFmAccountRevision.value;
 
   void setSession(LoginSession? session) {
     final accountId = session?.userId ?? session?.sessionId ?? session?.token;
@@ -305,7 +307,6 @@ class MusicApi {
     return PersonalFmBatch.fromJson(asMap(raw));
   }
 
-
   Future<VipReceiveHistory> vipReceiveHistory() async {
     final json = asMap(await _client.get('/youth/month/vip/record'));
     return VipReceiveHistory.fromJson(json);
@@ -529,6 +530,81 @@ class MusicApi {
         .toList();
     return SongPage(songs: songs, rawItemCount: items.length);
   }
+
+  static int _playlistRequestTimestamp = 0;
+
+  static int _freshPlaylistRequestTimestamp() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now > _playlistRequestTimestamp) return _playlistRequestTimestamp = now;
+    return ++_playlistRequestTimestamp;
+  }
+
+  Future<dynamic> cloudPlaylistOrderPage(
+    String listId, {
+    required int page,
+    required int pageSize,
+    required bool Function() isCurrent,
+  }) => _client.getOnce(
+    '/playlist/track/all/new',
+    {
+      'listid': listId,
+      'type': 0,
+      'page': page,
+      'pagesize': pageSize,
+      'timestamp': _freshPlaylistRequestTimestamp(),
+    },
+    preserveEnvelope: true,
+    acceptSession: isCurrent,
+  );
+
+  Future<dynamic> saveCloudPlaylistOrder(
+    String listId,
+    int version,
+    String data, {
+    required bool Function() isCurrent,
+  }) async {
+    const path = '/playlist/tracks/sort';
+    final body = {
+      'listid': listId,
+      'list_ver': version,
+      'type': 0,
+      'data': data,
+    };
+    try {
+      return await _client.post(
+        path,
+        body: body,
+        query: {'timestamp': _freshPlaylistRequestTimestamp()},
+        preserveEnvelope: true,
+        acceptSession: isCurrent,
+      );
+    } on ApiException catch (error) {
+      if (!_playlistSortRouteMissing(error, 'POST') || !isCurrent()) rethrow;
+    }
+
+    final query = {...body, 'timestamp': _freshPlaylistRequestTimestamp()};
+    // Keep the compatibility request below common proxy request-line limits.
+    if (AppConfig.apiUri(path, query).toString().length > 7500) {
+      throw ApiException('当前接口仅支持 GET，这个歌单的排序数据超过请求长度限制');
+    }
+    try {
+      return await _client.getOnce(
+        path,
+        query,
+        preserveEnvelope: true,
+        acceptSession: isCurrent,
+      );
+    } on ApiException catch (error) {
+      if (!_playlistSortRouteMissing(error, 'GET')) rethrow;
+      throw ApiException('当前音乐接口未提供歌曲排序服务', statusCode: 404);
+    }
+  }
+
+  static bool _playlistSortRouteMissing(ApiException error, String method) =>
+      error.statusCode == 405 ||
+      (error.statusCode == 404 &&
+          (error.message.trim().isEmpty ||
+              error.message.contains('Cannot $method /playlist/tracks/sort')));
 
   Future<PlayUrl> songUrl(
     Song song, {
