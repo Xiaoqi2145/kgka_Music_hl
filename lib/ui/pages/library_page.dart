@@ -485,6 +485,9 @@ class _LibraryPageState extends State<LibraryPage>
                 // theme 也在此订阅：背景图开关切换时列表行要随之磨砂/还原。
                 listenables: [widget.auth, _tabController, widget.theme],
                 builder: _buildPlaylistSection,
+                // 列表只关心「当前 tab 的这份歌单」和磨砂开关；点赞、封面、
+                // 资料刷新等无关通知不该把整份列表重跑一遍。
+                signature: _playlistSectionSignature,
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 160)),
             ],
@@ -494,9 +497,39 @@ class _LibraryPageState extends State<LibraryPage>
     );
   }
 
+  /// 歌单列表区的重建判据。
+  ///
+  /// 只包含真正会改变这一块渲染的输入：当前 tab 的列表内容、排序方式、
+  /// 多选状态与磨砂开关。`AuthController` 的其余通知不会改变这个值。
+  Object? _playlistSectionSignature() {
+    final current = _currentList;
+    return (
+      tab: _tabController.index,
+      sort: _sortMode,
+      multiSelect: _multiSelectMode,
+      selected: _selectedIndices.length,
+      frosted: libraryFrostedActive(
+        enabled: widget.theme.backgroundEnabled,
+        imagePath: widget.theme.backgroundImagePath,
+      ),
+      list: Object.hashAll(current.map(_playlistRowSignature)),
+    );
+  }
+
+  /// 单行渲染所依赖的字段集合。
+  int _playlistRowSignature(PlaylistSummary playlist) {
+    final isLiked = playlist.isLikedPlaylist;
+    return Object.hash(
+      _playlistKey(playlist),
+      playlist.title,
+      playlist.songCount,
+      isLiked ? widget.auth.likedCoverUrl : playlist.coverUrl,
+    );
+  }
+
   /// 构建歌单列表区（排序/多选工具条 + 虚拟化列表）。
   ///
-  /// 只在 [_ListenableSliver] 收到 auth 或 tab 变化时调用。
+  /// 只在 [_ListenableSliver] 的签名变化时调用。
   Widget _buildPlaylistSection(BuildContext context) {
     final current = _currentList;
     final sorted = _sortedPlaylists(current);
@@ -692,24 +725,42 @@ class _LibraryPageState extends State<LibraryPage>
 /// `CustomScrollView.slivers` 里不能放 [AnimatedBuilder]（sliver 必须是
 /// RenderSliver），但又不能为了监听一个控制器就把整棵滚动视图重建一遍。
 /// 这个部件把「订阅 → 重建」的范围收在单个 sliver 上。
+///
+/// [signature] 进一步把「通知」收窄成「真的变了」：`AuthController` 的通知点
+/// 很密（点赞状态、封面、资料刷新都会通知），而歌单列表只关心自己那几项数据。
+/// 签名相同就跳过重建，避免一次无关通知把整份列表重跑一遍。
 class _ListenableSliver extends StatefulWidget {
-  const _ListenableSliver({required this.listenables, required this.builder});
+  const _ListenableSliver({
+    required this.listenables,
+    required this.builder,
+    this.signature,
+  });
 
   final List<Listenable> listenables;
   final WidgetBuilder builder;
+
+  /// 由当前状态派生出的可比较值；为空时退化为「每次通知都重建」。
+  final Object? Function()? signature;
 
   @override
   State<_ListenableSliver> createState() => _ListenableSliverState();
 }
 
 class _ListenableSliverState extends State<_ListenableSliver> {
+  Object? _signature;
+
   void _handleChange() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final next = widget.signature?.call();
+    if (widget.signature != null && next == _signature) return;
+    _signature = next;
+    setState(() {});
   }
 
   @override
   void initState() {
     super.initState();
+    _signature = widget.signature?.call();
     for (final listenable in widget.listenables) {
       listenable.addListener(_handleChange);
     }

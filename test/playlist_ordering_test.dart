@@ -117,6 +117,54 @@ class _Player extends ChangeNotifier implements PlayerController {
 }
 
 void main() {
+  test('unchanged silent refresh does not notify listeners', () async {
+    SharedPreferences.setMockInitialValues({});
+    const login = LoginSession(userId: '7', token: 'test-token');
+    const playlistPayload = {
+      'listid': 12,
+      'global_collection_id': 'liked',
+      'name': '我喜欢',
+      'count': 2,
+      'is_def': 2,
+    };
+    final api = MusicApi(
+      ApiClient(
+        client: MockClient((request) async {
+          switch (request.url.path) {
+            case '/user/detail':
+              return response({'userid': '7', 'nickname': '同名'});
+            case '/user/playlist':
+              return response({
+                'userid': '7',
+                'info': [playlistPayload],
+              });
+            case '/playlist/track/all':
+              return response({
+                'songs': [track(81, 0)],
+              });
+            default:
+              fail('Unexpected request ${request.url.path}');
+          }
+        }),
+      ),
+    )..setSession(login);
+    final cache = _MemoryCache();
+    final auth = AuthController(api, cache)..session = login;
+    addTearDown(auth.dispose);
+    addTearDown(cache.dispose);
+
+    await auth.refreshProfile(silent: true);
+    final playlistsAfterFirst = auth.playlists;
+    var notifications = 0;
+    auth.addListener(() => notifications++);
+
+    // 第二次拉到的数据完全一样：不应产生任何界面重建。
+    await auth.refreshProfile(silent: true);
+
+    expect(notifications, 0);
+    expect(identical(auth.playlists, playlistsAfterFirst), isTrue);
+  });
+
   test('liked playlist cover follows the first song with artwork', () async {
     SharedPreferences.setMockInitialValues({
       'ka_music_user_id': '7',

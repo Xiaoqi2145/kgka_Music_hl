@@ -132,6 +132,10 @@ class UserProfile {
     );
   }
 
+  /// 头像与昵称都没变时，界面无需重建。
+  bool sameContent(UserProfile other) =>
+      nickname == other.nickname && avatarUrl == other.avatarUrl;
+
   Map<String, dynamic> toCache() => {
     'nickname': nickname,
     'avatarUrl': avatarUrl,
@@ -551,6 +555,28 @@ class PlaylistSummary {
       'musiclibId': musiclibId,
     };
   }
+
+  /// 判断两个歌单在界面上是否完全等价。
+  ///
+  /// 用于避免「数据没变也通知 UI 重建」：接口返回的对象每次都是新实例，
+  /// 不能靠 `identical` 或 `==`（未重写）来判定是否真的发生了变化。
+  bool sameContent(PlaylistSummary other) =>
+      id == other.id &&
+      title == other.title &&
+      subtitle == other.subtitle &&
+      coverUrl == other.coverUrl &&
+      songCount == other.songCount &&
+      playCount == other.playCount &&
+      isDefault == other.isDefault &&
+      creatorName == other.creatorName &&
+      creatorUserId == other.creatorUserId &&
+      currentUserId == other.currentUserId &&
+      sourceGlobalId == other.sourceGlobalId &&
+      sourceListId == other.sourceListId &&
+      type == other.type &&
+      source == other.source &&
+      listId == other.listId &&
+      musiclibId == other.musiclibId;
 }
 
 /// 歌曲来源平台。

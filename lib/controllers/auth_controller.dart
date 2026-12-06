@@ -36,9 +36,42 @@ class AuthController extends ChangeNotifier {
   bool isLoading = false;
   String? errorMessage;
   LoginSession? session;
-  UserProfile? profile;
-  List<PlaylistSummary> playlists = const [];
+  UserProfile? _profile;
+  List<PlaylistSummary> _playlists = const [];
   Future<void> Function()? onLogout;
+
+  /// 当前账号资料。
+  ///
+  /// 内容没变时保留原引用，订阅方据此可以跳过多余重建。
+  UserProfile? get profile => _profile;
+  set profile(UserProfile? value) {
+    final previous = _profile;
+    if (identical(previous, value)) return;
+    if (previous != null && value != null && previous.sameContent(value)) {
+      return;
+    }
+    _profile = value;
+  }
+
+  /// 当前账号的歌单列表。
+  ///
+  /// 只有内容真的变了才保留新列表，否则维持原引用：订阅方（「我的」页列表、
+  /// 快捷卡片、详情页头图）在无关通知下拿到的仍是同一个对象，可以据此跳过多余
+  /// 重建。接口每次返回的都是新实例，所以这里按字段逐项比较而不是比引用。
+  List<PlaylistSummary> get playlists => _playlists;
+  set playlists(List<PlaylistSummary> value) {
+    if (_samePlaylists(_playlists, value)) return;
+    _playlists = value;
+  }
+
+  bool _samePlaylists(List<PlaylistSummary> a, List<PlaylistSummary> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!a[i].sameContent(b[i])) return false;
+    }
+    return true;
+  }
 
   final Set<String> _likedHashes = {};
   ({(String, int, int) playlist, String? url})? _likedCover;
@@ -988,24 +1021,10 @@ class AuthController extends ChangeNotifier {
     await prefs.remove(_playlistCacheKey);
   }
 
-  /// 判断两份歌单列表是否完全一致（决定要不要重写磁盘缓存）。
-  bool _samePlaylistCache(
-    List<PlaylistSummary>? a,
-    List<PlaylistSummary> b,
-  ) {
-    if (a == null || a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      final left = a[i];
-      final right = b[i];
-      if (left.id != right.id ||
-          left.title != right.title ||
-          left.coverUrl != right.coverUrl ||
-          left.songCount != right.songCount ||
-          left.listId != right.listId) {
-        return false;
-      }
-    }
-    return true;
+  /// 判断磁盘上的缓存内容是否与待写入数据完全一致。
+  bool _samePlaylistCache(List<PlaylistSummary>? a, List<PlaylistSummary> b) {
+    if (a == null) return false;
+    return _samePlaylists(a, b);
   }
 
   String get _playlistCacheKey {
@@ -1060,6 +1079,13 @@ class AuthController extends ChangeNotifier {
       notifyListeners();
     }
 
+    // 静默刷新时记下通知快照：数据没变就不必再通知一遍，
+    // 否则冷启动会白跑一整轮歌单列表重建。
+    final errorBefore = errorMessage;
+    final isLoadingBefore = isLoading;
+    final playlistsBefore = _playlists;
+    final profileBefore = _profile;
+
     try {
       await action();
       errorMessage = null;
@@ -1067,7 +1093,12 @@ class AuthController extends ChangeNotifier {
       errorMessage = _errorText(error);
     } finally {
       isLoading = false;
-      notifyListeners();
+      final changed =
+          !identical(playlistsBefore, _playlists) ||
+          !identical(profileBefore, _profile) ||
+          errorBefore != errorMessage ||
+          isLoadingBefore != isLoading;
+      if (changed) notifyListeners();
     }
   }
 
