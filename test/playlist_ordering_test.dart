@@ -14,6 +14,7 @@ import 'package:kgka_music_hl/services/music_api.dart';
 import 'package:kgka_music_hl/services/playlist_ordering.dart';
 import 'package:kgka_music_hl/ui/pages/playlist_detail_page.dart';
 import 'package:kgka_music_hl/ui/pages/playlist_order_page.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 const target = (
   userId: '7',
@@ -116,6 +117,189 @@ class _Player extends ChangeNotifier implements PlayerController {
 }
 
 void main() {
+  test('liked playlist cover follows the first song with artwork', () async {
+    SharedPreferences.setMockInitialValues({
+      'ka_music_user_id': '7',
+      'ka_music_token': 'test-token',
+    });
+    const login = LoginSession(userId: '7', token: 'test-token');
+    final tailRequested = Completer<void>();
+    final releaseTail = Completer<void>();
+    final profileRequested = Completer<void>();
+    final releaseProfile = Completer<void>();
+    var restoring = false;
+    var songs = <Map<String, Object>>[
+      {...track(81, 0), 'hash': 'no-cover'},
+      {
+        ...track(95, 1),
+        'hash': 'liked-cover',
+        'trans_param': {'union_cover': '//example.invalid/{size}/liked.jpg'},
+      },
+      {
+        ...track(97, 2),
+        'hash': 'next',
+        'cover': 'https://example.invalid/next.jpg',
+      },
+    ];
+    final api = MusicApi(
+      ApiClient(
+        client: MockClient((request) async {
+          switch (request.url.path) {
+            case '/login/token':
+              return response({'userid': '7', 'token': 'test-token'});
+            case '/user/detail':
+              if (restoring) {
+                profileRequested.complete();
+                await releaseProfile.future;
+              }
+              return response({'userid': '7'});
+            case '/user/playlist':
+              return response({
+                'userid': '7',
+                'info': [
+                  {
+                    'listid': 12,
+                    'global_collection_id': 'liked',
+                    'name': '我喜欢',
+                    'count': songs.length,
+                    'is_def': 2,
+                  },
+                ],
+              });
+            case '/playlist/track/all':
+              expect(request.url.queryParameters['id'], 'liked');
+              if (!releaseTail.isCompleted) {
+                if (request.url.queryParameters['page'] == '2') {
+                  tailRequested.complete();
+                  await releaseTail.future;
+                  return response({'songs': []});
+                }
+                return response({
+                  'songs': [
+                    ...songs,
+                    for (var i = 3; i < 200; i++) track(i, i),
+                  ],
+                });
+              }
+              return response({'songs': songs});
+            case '/playlist/tracks/del':
+              expect(request.url.queryParameters['fileids'], '95');
+              songs = songs.where((song) => song['fileid'] != 95).toList();
+              return response({'status': 1});
+            default:
+              if (request.url.path == '/youth/month/vip/record') {
+                return response({'status': 0});
+              }
+              fail('Unexpected request ${request.url.path}');
+          }
+        }),
+      ),
+    )..setSession(login);
+    final cache = _MemoryCache();
+    final auth = AuthController(api, cache)..session = login;
+    addTearDown(auth.dispose);
+    addTearDown(cache.dispose);
+
+    final refresh = auth.refreshProfile();
+    await tailRequested.future.timeout(const Duration(seconds: 2));
+    expect(auth.likedCoverUrl, 'https://example.invalid/480/liked.jpg');
+    releaseTail.complete();
+    await refresh;
+
+    restoring = true;
+    final restored = AuthController(api, cache);
+    addTearDown(restored.dispose);
+    final restore = restored.restore();
+    await profileRequested.future.timeout(const Duration(seconds: 2));
+    expect(restored.isRestoring, isFalse);
+    expect(restored.likedCoverUrl, auth.likedCoverUrl);
+    releaseProfile.complete();
+    await restore;
+    restoring = false;
+
+    final updated = Completer<void>();
+    auth.addListener(() {
+      if (auth.likedCoverUrl == 'https://example.invalid/next.jpg' &&
+          !updated.isCompleted) {
+        updated.complete();
+      }
+    });
+    await auth.toggleLike(Song.fromPlaylist(songs[1]));
+    await updated.future.timeout(const Duration(seconds: 2));
+
+    songs = [];
+    await auth.refreshProfile();
+    expect(auth.likedCoverUrl, isNull);
+  });
+
+  test('liked cover refresh coalesces concurrent requests', () async {
+    SharedPreferences.setMockInitialValues({});
+    const login = LoginSession(userId: '7', token: 'test-token');
+    var trackRequests = 0;
+    var holdRequests = true;
+    final release = Completer<void>();
+    final firstRequest = Completer<void>();
+    final songs = [
+      {...track(81, 0), 'hash': 'no-cover'},
+      {
+        ...track(95, 1),
+        'hash': 'liked-cover',
+        'trans_param': {'union_cover': '//example.invalid/{size}/liked.jpg'},
+      },
+    ];
+    final api = MusicApi(
+      ApiClient(
+        client: MockClient((request) async {
+          switch (request.url.path) {
+            case '/user/detail':
+              return response({'userid': '7'});
+            case '/user/playlist':
+              return response({
+                'userid': '7',
+                'info': [
+                  {
+                    'listid': 12,
+                    'global_collection_id': 'liked',
+                    'name': '我喜欢',
+                    'count': songs.length,
+                    'is_def': 2,
+                  },
+                ],
+              });
+            case '/playlist/track/all':
+              trackRequests++;
+              if (!firstRequest.isCompleted) firstRequest.complete();
+              if (holdRequests) await release.future;
+              return response({'songs': songs});
+            default:
+              fail('Unexpected request ${request.url.path}');
+          }
+        }),
+      ),
+    )..setSession(login);
+    final cache = _MemoryCache();
+    final auth = AuthController(api, cache)..session = login;
+    addTearDown(auth.dispose);
+    addTearDown(cache.dispose);
+
+    // 第一次拉取被挂住时再触发一次：必须复用同一个在途请求。
+    final first = auth.refreshProfile();
+    await firstRequest.future.timeout(const Duration(seconds: 2));
+    final second = auth.refreshProfile();
+    // 让第二次刷新走到封面拉取那一步；此时第一次仍未返回。
+    for (var i = 0; i < 20; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    holdRequests = false;
+    release.complete();
+    await first.timeout(const Duration(seconds: 2));
+    await second.timeout(const Duration(seconds: 2));
+
+    expect(trackRequests, 1);
+    expect(auth.likedCoverUrl, 'https://example.invalid/480/liked.jpg');
+  });
+
   testWidgets('playlist detail saves cloud order and uses it for Play All', (
     tester,
   ) async {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,24 @@ class AuthController extends ChangeNotifier {
   Future<void> Function()? onLogout;
 
   final Set<String> _likedHashes = {};
+  ({(String, int, int) playlist, String? url})? _likedCover;
+
+  /// 正在进行中的「我喜欢」封面拉取。
+  ///
+  /// 启动时的全量同步、点赞/取消点赞、歌曲排序保存都会触发封面刷新，
+  /// 它们拉的是同一份分页列表。同一所有者（歌单 id / 账号版本 / 接口源版本）
+  /// 只允许存在一次在途请求，后来者直接复用，避免同一列表被反复翻页。
+  ({
+    String id,
+    int accountRevision,
+    int sourceRevision,
+    bool fullList,
+    Future<void> future,
+  })?
+  _likedCoverJob;
+
+  /// 上一次成功写入磁盘的歌单列表，用于跳过内容相同的重复写盘。
+  List<PlaylistSummary>? _playlistCacheSnapshot;
 
   bool get isLoggedIn => session?.isValid == true;
 
@@ -80,6 +99,7 @@ class AuthController extends ChangeNotifier {
         rethrow;
       }
       notifyListeners();
+      unawaited(_refreshLikedCover());
     });
   }
 
@@ -90,6 +110,25 @@ class AuthController extends ChangeNotifier {
       }
     }
     return null;
+  }
+
+  (String, int, int)? get _likedCoverPlaylist {
+    final playlist = likedPlaylist;
+    if (playlist == null) return null;
+    return (
+      playlist.id,
+      _api.accountRevision,
+      AppConfig.apiSourceRevision.value,
+    );
+  }
+
+  String? get likedCoverUrl {
+    final cover = _likedCover;
+    if (cover != null && cover.playlist == _likedCoverPlaylist) {
+      return cover.url;
+    }
+    final playlist = likedPlaylist;
+    return playlist?.songCount == 0 ? null : playlist?.coverUrl;
   }
 
   List<PlaylistSummary> get createdPlaylists {
@@ -251,7 +290,17 @@ class AuthController extends ChangeNotifier {
               accepted: pending.accepted,
               isCurrent: isCurrent,
             );
-      if (isCurrent()) await _cachePlaylistOrder(result);
+      if (isCurrent()) {
+        await _cachePlaylistOrder(result);
+        if (isCurrent() && item.isLikedPlaylist) {
+          final cover = firstPlaylistSongCover(result.songs);
+          if (cover == null && result.songs.isNotEmpty) {
+            unawaited(_refreshLikedCover());
+          } else {
+            await _setLikedCover(cover);
+          }
+        }
+      }
       return result;
     });
   }
@@ -296,6 +345,7 @@ class AuthController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _likedCoverJob = null;
     playlistOrderChanges.dispose();
     super.dispose();
   }
@@ -345,6 +395,7 @@ class AuthController extends ChangeNotifier {
         if (target.isLikedPlaylist) {
           _likedHashes.add(song.hash);
           await _persistLikedHashes();
+          unawaited(_refreshLikedCover());
         }
       }),
     );
@@ -365,6 +416,7 @@ class AuthController extends ChangeNotifier {
         if (target.isLikedPlaylist) {
           _likedHashes.remove(song.hash);
           await _persistLikedHashes();
+          unawaited(_refreshLikedCover());
         }
       }),
     );
@@ -406,6 +458,7 @@ class AuthController extends ChangeNotifier {
       }
 
       playlists = await _loadCachedPlaylists();
+      await _restoreLikedCover(prefs);
       await _loadLikedHashes();
       // 先读缓存的用户信息，静默刷新由 refreshProfile 完成
       final cachedProfile = await _cacheService.read<UserProfile>(
@@ -576,6 +629,7 @@ class AuthController extends ChangeNotifier {
         profile = null;
         playlists = const [];
         _likedHashes.clear();
+        _resetLikedCaches();
         _api.setSession(null);
         await prefs.remove(_tokenKey);
         await prefs.remove(_t1Key);
@@ -589,19 +643,231 @@ class AuthController extends ChangeNotifier {
     });
   }
 
+  /// 触发一次「我喜欢」封面刷新，并让后续的同步复用这次在途请求。
+  ///
+  /// 返回的 Future 只表示「已经有一次刷新在跑」，不保证本次调用真的发了请求：
+  /// 同一份歌单已有在途请求时直接复用，避免点赞连点时把整份分页列表拉 N 遍。
+  Future<void> _refreshLikedCover() {
+    final playlist = likedPlaylist;
+    final coverPlaylist = _likedCoverPlaylist;
+    if (playlist == null || coverPlaylist == null) {
+      return Future<void>.value();
+    }
+    return _likedCoverRequest(
+      playlist.id,
+      coverPlaylist,
+      (songs) async {
+        if (songs.isEmpty) {
+          await _setLikedCover(null);
+          return;
+        }
+        final cover = firstPlaylistSongCover(songs);
+        await _setLikedCover(cover ?? playlist.coverUrl);
+      },
+      onPartial: (songs) {
+        // 首页数据一到就先上封面，不必等整份列表翻完。
+        final cover = firstPlaylistSongCover(songs);
+        if (cover != null) unawaited(_setLikedCover(cover));
+      },
+    );
+  }
+
+  /// 全量同步「我喜欢」的歌曲（覆盖点赞哈希）并刷新封面。
+  ///
+  /// 与 [_refreshLikedCover] 共用同一套在途去重：启动刷新与随后的点赞刷新
+  /// 会合并成一次分页拉取，而不是把整份列表拉两遍。
   Future<void> _syncLikedSongs() async {
     final playlist = likedPlaylist;
-    if (playlist == null) return;
+    final coverPlaylist = _likedCoverPlaylist;
+    if (playlist == null || coverPlaylist == null) return;
 
     try {
-      final songs = await _api.playlistSongs(playlist.id, fetchAll: true);
-      _likedHashes.clear();
-      for (final song in songs) {
-        _likedHashes.add(song.hash);
-      }
+      await _likedCoverRequest(
+        playlist.id,
+        coverPlaylist,
+        (songs) async {
+          if (songs.isEmpty) {
+            await _setLikedCover(null);
+          } else {
+            final cover = firstPlaylistSongCover(songs);
+            await _setLikedCover(cover ?? playlist.coverUrl);
+          }
+          _applyLikedSongs(songs);
+        },
+        onPartial: (songs) {
+          final cover = firstPlaylistSongCover(songs);
+          if (cover != null) unawaited(_setLikedCover(cover));
+        },
+        fullList: true,
+      );
       await _persistLikedHashes();
     } catch (_) {
       await _loadLikedHashes();
+    }
+  }
+
+  /// 按需拉取整份「我喜欢」列表，并在 [store] 中处理结果。
+  ///
+  /// 同一所有者已有在途请求时直接复用，不发新请求。这一层就是启动时的
+  /// 全量同步与紧随其后的点赞刷新合并成一次分页拉取的地方。
+  Future<void> _likedCoverRequest(
+    String playlistId,
+    (String, int, int) owner,
+    Future<void> Function(List<Song> songs) store, {
+    void Function(List<Song> songs)? onPartial,
+    bool fullList = false,
+  }) {
+    if (_disposed || owner != _likedCoverPlaylist) {
+      return Future<void>.value();
+    }
+
+    final inFlight = _likedCoverJob;
+    if (inFlight != null &&
+        inFlight.id == playlistId &&
+        inFlight.accountRevision == owner.$2 &&
+        inFlight.sourceRevision == owner.$3 &&
+        (inFlight.fullList || !fullList)) {
+      // 只要对方拉的页数不少于自己，就直接搭车：仅取封面的请求可以复用
+      // 正在进行的全量拉取，反之则不行（全量需要把整份列表翻完）。
+      return inFlight.future;
+    }
+
+    final future = _fetchLikedSongs(
+      playlistId,
+      owner,
+      store,
+      onPartial: onPartial,
+      fullList: fullList,
+    );
+    final job = (
+      id: playlistId,
+      accountRevision: owner.$2,
+      sourceRevision: owner.$3,
+      fullList: fullList,
+      future: future,
+    );
+    _likedCoverJob = job;
+    unawaited(
+      future.whenComplete(() {
+        if (identical(_likedCoverJob, job)) _likedCoverJob = null;
+      }),
+    );
+    return future;
+  }
+
+  /// 真正执行分页拉取。
+  ///
+  /// [fullList] 为 true 时必须把整份列表翻完（调用方要用它覆盖点赞哈希）；
+  /// 否则一拿到封面就停，避免为了一个封面把上千首全部拉下来。
+  Future<void> _fetchLikedSongs(
+    String playlistId,
+    (String, int, int) owner,
+    Future<void> Function(List<Song> songs) store, {
+    void Function(List<Song> songs)? onPartial,
+    bool fullList = false,
+  }) async {
+    const pageSize = 200;
+    final songs = <Song>[];
+    bool isCurrent() => !_disposed && owner == _likedCoverPlaylist;
+
+    try {
+      for (var page = 1; ; page++) {
+        if (!isCurrent()) return;
+        final result = await _api.playlistSongPage(
+          playlistId,
+          page: page,
+          pageSize: pageSize,
+        );
+        if (!isCurrent()) return;
+        songs.addAll(result.songs);
+        if (songs.isNotEmpty) onPartial?.call(List<Song>.unmodifiable(songs));
+        if (result.songs.isEmpty || result.rawItemCount < pageSize) break;
+        // 只取封面时，首页拿到封面就没有继续翻页的必要。
+        if (!fullList && firstPlaylistSongCover(songs) != null) break;
+      }
+    } catch (_) {
+      // 歌单暂时不可用时保留上一次的封面，不把界面打回占位图。
+      return;
+    }
+
+    if (!isCurrent()) return;
+    await store(songs);
+  }
+
+  /// 用一份完整列表覆盖点赞哈希集合，并标记快照已同步。
+  void _applyLikedSongs(List<Song> songs) {
+    _likedHashes.clear();
+    for (final song in songs) {
+      _likedHashes.add(song.hash);
+    }
+  }
+
+  String? get _likedCoverCacheKey {
+    final userId = session?.userId;
+    return userId == null || userId.isEmpty
+        ? null
+        : 'cache_user_liked_cover_$userId';
+  }
+
+  Future<void> _setLikedCover(String? url, {bool notify = true}) async {
+    final playlist = _likedCoverPlaylist;
+    if (_disposed || playlist == null) return;
+    final cover = (playlist: playlist, url: url);
+    if (_likedCover == cover) return;
+    _likedCover = cover;
+    final key = _likedCoverCacheKey;
+    final apiBase = AppConfig.effectiveBaseUrl;
+    if (notify) notifyListeners();
+    if (key == null) return;
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_disposed ||
+          cover != _likedCover ||
+          playlist != _likedCoverPlaylist) {
+        return;
+      }
+      await prefs.setString(
+        key,
+        jsonEncode({'playlistId': playlist.$1, 'apiBase': apiBase, 'url': url}),
+      );
+    } catch (_) {
+      // The cover stays available in memory if the disk write fails.
+    }
+  }
+
+  Future<void> _restoreLikedCover(SharedPreferences prefs) async {
+    final playlist = likedPlaylist;
+    final coverPlaylist = _likedCoverPlaylist;
+    final key = _likedCoverCacheKey;
+    if (playlist == null || coverPlaylist == null || key == null) return;
+
+    try {
+      final raw = prefs.getString(key);
+      final saved = raw == null
+          ? const <String, dynamic>{}
+          : asMap(jsonDecode(raw));
+      if (saved['playlistId'] == playlist.id &&
+          saved['apiBase'] == AppConfig.effectiveBaseUrl &&
+          saved.containsKey('url')) {
+        _likedCover = (playlist: coverPlaylist, url: asString(saved['url']));
+        return;
+      }
+    } catch (_) {
+      // Older versions can still have a cached song order.
+    }
+
+    final target = playlistOrderTarget(playlist);
+    if (target == null) return;
+    try {
+      final songs = await readCachedPlaylistOrder(target);
+      if (songs == null || coverPlaylist != _likedCoverPlaylist || _disposed) {
+        return;
+      }
+      final cover = firstPlaylistSongCover(songs);
+      if (cover != null) await _setLikedCover(cover, notify: false);
+    } catch (_) {
+      // Normal playlist refresh will recover the cover.
     }
   }
 
@@ -711,12 +977,35 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> _saveCachedPlaylists(List<PlaylistSummary> playlists) async {
+    // 数据没变就不重写：否则每次冷启动都会把同一份歌单列表重新落盘一遍。
+    if (_samePlaylistCache(_playlistCacheSnapshot, playlists)) return;
     await _cacheService.write(_playlistCacheKeyV2, {
       'playlists': playlists.map((p) => p.toCache()).toList(),
     });
+    _playlistCacheSnapshot = List<PlaylistSummary>.unmodifiable(playlists);
     // 新缓存写入后清理旧 SharedPreferences key，避免长期双轨存储。
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_playlistCacheKey);
+  }
+
+  /// 判断两份歌单列表是否完全一致（决定要不要重写磁盘缓存）。
+  bool _samePlaylistCache(
+    List<PlaylistSummary>? a,
+    List<PlaylistSummary> b,
+  ) {
+    if (a == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final left = a[i];
+      final right = b[i];
+      if (left.id != right.id ||
+          left.title != right.title ||
+          left.coverUrl != right.coverUrl ||
+          left.songCount != right.songCount ||
+          left.listId != right.listId) {
+        return false;
+      }
+    }
+    return true;
   }
 
   String get _playlistCacheKey {
@@ -739,6 +1028,7 @@ class AuthController extends ChangeNotifier {
     profile = null;
     playlists = const [];
     _likedHashes.clear();
+    _resetLikedCaches();
     _api.setSession(null);
     await prefs.remove(_tokenKey);
     await prefs.remove(_t1Key);
@@ -748,6 +1038,16 @@ class AuthController extends ChangeNotifier {
     await prefs.remove(_likedHashesKey);
     await _cacheService.clearUserCache(null);
     notifyListeners();
+  }
+
+  /// 清空「我喜欢」相关的内存缓存与在途状态。
+  ///
+  /// 账号切换后旧的歌单 id / 封面一律不能复用，在途请求的后续写入也会
+  /// 因为所有者三元组不匹配而被丢弃。
+  void _resetLikedCaches() {
+    _likedCover = null;
+    _likedCoverJob = null;
+    _playlistCacheSnapshot = null;
   }
 
   Future<void> _run(

@@ -783,12 +783,14 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     }
   }
 
-  /// 比较两份歌曲列表是否内容一致（按 hash 逐项比较）。
+  /// 封面更新也需要替换缓存中的歌曲。
   bool _listEquals(List<Song> a, List<Song> b) {
     if (identical(a, b)) return true;
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
-      if (a[i].hash != b[i].hash) return false;
+      if (a[i].hash != b[i].hash || a[i].coverUrl != b[i].coverUrl) {
+        return false;
+      }
     }
     return true;
   }
@@ -836,6 +838,22 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   }
 
   PlaylistSummary get _currentPlaylist => _info ?? widget.playlist;
+
+  Widget _buildHeader() {
+    final info = _currentPlaylist;
+    if (!widget.playlist.isLikedPlaylist) {
+      return _HeroHeader(info: info, coverUrl: info.coverUrl);
+    }
+
+    final trackCover = firstPlaylistSongCover(_songs);
+    return ListenableSelector<AuthController, String?>(
+      listenable: widget.auth,
+      selector: (_, auth) => auth.likedPlaylist?.id == widget.playlist.id
+          ? auth.likedCoverUrl ?? trackCover
+          : trackCover ?? info.coverUrl,
+      builder: (_, coverUrl) => _HeroHeader(info: info, coverUrl: coverUrl),
+    );
+  }
 
   PlaylistSummary get _libraryPlaylist {
     return widget.auth.findUserPlaylist(_currentPlaylist) ?? _currentPlaylist;
@@ -1173,9 +1191,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                       ? null
                       : FlexibleSpaceBar(
                           stretchModes: const [StretchMode.zoomBackground],
-                          background: _HeroHeader(
-                            info: _info ?? widget.playlist,
-                          ),
+                          background: _buildHeader(),
                         ),
                 ),
                 if (_isInitialLoading)
@@ -1318,9 +1334,10 @@ class _ActionOptionTile extends StatelessWidget {
 }
 
 class _HeroHeader extends StatelessWidget {
-  const _HeroHeader({required this.info});
+  const _HeroHeader({required this.info, required this.coverUrl});
 
   final PlaylistSummary info;
+  final String? coverUrl;
 
   @override
   Widget build(BuildContext context) {
@@ -1352,11 +1369,7 @@ class _HeroHeader extends StatelessWidget {
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  Artwork(
-                    url: info.coverUrl,
-                    size: artworkSize,
-                    borderRadius: 16,
-                  ),
+                  Artwork(url: coverUrl, size: artworkSize, borderRadius: 16),
                   const SizedBox(width: 16),
                   Expanded(
                     child: Column(

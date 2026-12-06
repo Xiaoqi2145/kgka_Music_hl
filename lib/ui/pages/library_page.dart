@@ -613,6 +613,9 @@ class _LibraryPageState extends State<LibraryPage>
             return _PlaylistGroupTile(
               key: ValueKey(_playlistKey(playlist)),
               playlist: playlist,
+              coverUrl: playlist.isLikedPlaylist
+                  ? widget.auth.likedCoverUrl
+                  : playlist.coverUrl,
               frosted: frosted,
               selected: _multiSelectMode && _selectedIndices.contains(index),
               multiSelectMode: _multiSelectMode,
@@ -657,6 +660,9 @@ class _LibraryPageState extends State<LibraryPage>
               ),
               child: _PlaylistRow(
                 playlist: playlist,
+                coverUrl: playlist.isLikedPlaylist
+                    ? widget.auth.likedCoverUrl
+                    : playlist.coverUrl,
                 selected: _multiSelectMode && _selectedIndices.contains(index),
                 multiSelectMode: _multiSelectMode,
                 onTap: _multiSelectMode
@@ -843,7 +849,7 @@ class _QuickActionRow extends StatelessWidget {
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.only(right: 18),
           children: [
-            // 「我喜欢」依赖 auth，单独订阅：count 与跳转目标都随登录态变化。
+            // 「我喜欢」的歌曲数和跳转目标都随账号歌单更新。
             AnimatedBuilder(
               animation: auth,
               builder: (context, _) {
@@ -1281,6 +1287,7 @@ class _PlaylistGroupTile extends StatelessWidget {
   const _PlaylistGroupTile({
     super.key,
     required this.playlist,
+    required this.coverUrl,
     required this.frosted,
     required this.selected,
     required this.multiSelectMode,
@@ -1289,6 +1296,7 @@ class _PlaylistGroupTile extends StatelessWidget {
   });
 
   final PlaylistSummary playlist;
+  final String? coverUrl;
   final bool frosted;
   final bool selected;
   final bool multiSelectMode;
@@ -1307,6 +1315,7 @@ class _PlaylistGroupTile extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         child: _PlaylistRow(
           playlist: playlist,
+          coverUrl: coverUrl,
           selected: selected,
           multiSelectMode: multiSelectMode,
           onTap: onTap,
@@ -1322,6 +1331,7 @@ class _PlaylistGroupTile extends StatelessWidget {
 class _PlaylistRow extends StatelessWidget {
   const _PlaylistRow({
     required this.playlist,
+    required this.coverUrl,
     required this.onTap,
     this.onLongPress,
     this.selected = false,
@@ -1330,6 +1340,7 @@ class _PlaylistRow extends StatelessWidget {
   });
 
   final PlaylistSummary playlist;
+  final String? coverUrl;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
   final bool selected;
@@ -1371,7 +1382,7 @@ class _PlaylistRow extends StatelessWidget {
                 ),
               )
             else
-              Artwork(url: playlist.coverUrl, size: 44, borderRadius: 8),
+              Artwork(url: coverUrl, size: 44, borderRadius: 8),
             const SizedBox(width: 12),
             Expanded(
               child: Column(

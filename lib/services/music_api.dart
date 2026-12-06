@@ -480,6 +480,7 @@ class MusicApi {
     int pageSize = 80,
     bool fetchAll = false,
     bool Function()? shouldCancel,
+    void Function(List<Song>)? onPage,
   }) async {
     if (!fetchAll) {
       final songPage = await playlistSongPage(
@@ -487,6 +488,7 @@ class MusicApi {
         page: page,
         pageSize: pageSize,
       );
+      if (songPage.songs.isNotEmpty) onPage?.call(songPage.songs);
       return songPage.songs;
     }
 
@@ -504,6 +506,7 @@ class MusicApi {
       if (songs.isEmpty) break;
       allSongs.addAll(songs);
       if (shouldCancel?.call() == true) break;
+      onPage?.call(songs);
       if (songPage.rawItemCount < perPage) break;
       currentPage++;
     }

@@ -693,26 +693,32 @@ class Song {
   factory Song.fromPlaylist(Map<String, dynamic> json) {
     final artists = parseArtists(json);
     final artist = artists.map((artist) => artist.name).join(' / ');
-    final albumInfo = json['albuminfo'];
-    final albumMap = albumInfo is Map<String, dynamic> ? albumInfo : null;
+    final album = asMap(json['albuminfo'] ?? json['album_info']);
+    final audio = asMap(json['audio_info']);
+    final transParam = asMap(json['trans_param']);
+    final cover = [
+      json['cover'],
+      album['sizable_cover'],
+      album['cover'],
+      json['pic'],
+      json['img'],
+      json['album_sizable_cover'],
+      audio['img'],
+      transParam['union_cover'],
+    ].map(_playlistSongCoverUrl).whereType<String>().firstOrNull;
 
     return Song(
       id: asString(json['fileid']) ?? asString(json['hash']) ?? '',
       title: asString(json['name']) ?? asString(json['audio_name']) ?? '未知歌曲',
       artist: artist.isNotEmpty ? artist : '未知艺人',
       hash: asString(json['hash']) ?? '',
-      albumId: asString(json['album_id']) ?? asString(albumMap?['album_id']),
+      albumId: asString(json['album_id']) ?? asString(album['album_id']),
       albumAudioId:
           asString(json['mixsongid']) ??
           asString(json['album_audio_id']) ??
           asString(json['audio_id']),
-      albumName:
-          asString(albumMap?['album_name']) ?? asString(json['album_name']),
-      coverUrl: normalizeImageUrl(
-        asString(json['cover']) ??
-            asString(albumMap?['sizable_cover']) ??
-            asString(albumMap?['cover']),
-      ),
+      albumName: asString(album['album_name']) ?? asString(json['album_name']),
+      coverUrl: cover,
       artists: artists,
       duration: durationFromMilliseconds(json['timelen']),
     );
@@ -757,7 +763,6 @@ class Song {
           durationFromMilliseconds(json['timelen']),
     );
   }
-
 
   factory Song.fromAlbum(Map<String, dynamic> json) {
     final base = asMap(json['base']);
@@ -844,8 +849,6 @@ class Song {
     );
   }
 }
-
-
 
 class PlaylistDetail {
   const PlaylistDetail({required this.info, required this.songs});
@@ -1736,6 +1739,23 @@ String? normalizeImageUrl(String? url, {int size = 480}) {
       .replaceAll('/{size}/', '/$size/')
       .replaceAll('/{SIZE}/', '/$size/');
 }
+
+String? _playlistSongCoverUrl(Object? value) {
+  final url = normalizeImageUrl(asString(value));
+  if (url == null) return null;
+  final absoluteUrl = url.startsWith('//') ? 'https:$url' : url;
+  final uri = Uri.tryParse(absoluteUrl);
+  return uri != null &&
+          (uri.scheme == 'http' || uri.scheme == 'https') &&
+          uri.host.isNotEmpty
+      ? absoluteUrl
+      : null;
+}
+
+String? firstPlaylistSongCover(Iterable<Song> songs) => songs
+    .map((song) => _playlistSongCoverUrl(song.coverUrl))
+    .whereType<String>()
+    .firstOrNull;
 
 String formatDuration(Duration? duration) {
   if (duration == null) {
