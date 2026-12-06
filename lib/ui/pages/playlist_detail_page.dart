@@ -92,12 +92,16 @@ void openPlaylistDetail({
         parent: animation,
         curve: Curves.easeOutCubic,
       );
+      // RepaintBoundary 把面板内容固定成一个独立图层：滑入期间每帧只改变该
+      // 图层的位移（合成器工作），不会因为位移而重新布局或重新光栅化整棵
+      // 子树。面板底部有 MiniPlayer 的 BackdropFilter，没有这层边界时滑入
+      // 的每一帧都会重做一次 18px 高斯模糊。
       return SlideTransition(
         position: Tween<Offset>(
           begin: const Offset(1, 0),
           end: Offset.zero,
         ).animate(curved),
-        child: child,
+        child: RepaintBoundary(child: child),
       );
     },
   );
@@ -130,6 +134,13 @@ class PlaylistDetailPage extends StatefulWidget {
 
 class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   static const _pageSize = 50;
+
+  /// 歌曲行固定高度：50 封面 + 上下各 9 的 padding = 68。
+  ///
+  /// 行内是单行标题 + 单行歌手 + 时长，高度不随内容变化，因此可以安全地
+  /// 交给 [SliverList] 做定高布局：滚动范围与可见区间先用算术求出，首帧
+  /// 只构建真正可见的行，不必「先建再量」。
+  static const double _playlistRowExtent = 68;
 
   final _scrollController = ScrollController();
   final _searchController = TextEditingController();
@@ -1232,26 +1243,33 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                   else ...[
                     SliverPadding(
                       padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                      sliver: SliverList.separated(
-                        itemCount: _filteredSongs.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 2),
-                        itemBuilder: (context, index) {
+                      // 定高列表：行高 68 + 分隔 2 = 70，滚动范围与可见区间
+                      // 可以先用算术求出，首帧不必「先建再量」。旧写法用
+                      // SliverList.separated，没有 itemExtent，每一行都要先
+                      // 构建再测量，打开面板的第一帧因此把整屏可见行全跑一遍
+                      // build + layout。行内容与间距完全不变。
+                      sliver: SliverFixedExtentList(
+                        itemExtent: _playlistRowExtent + 2,
+                        delegate: SliverChildBuilderDelegate((context, index) {
                           final song = _filteredSongs[index];
-                          return _SongRow(
-                            song: song,
-                            index: index + 1,
-                            player: widget.player,
-                            canDelete: _canEdit,
-                            onTap: () async {
-                              final queue = _queueForImmediatePlayback(song);
-                              if (!mounted || queue.isEmpty) return;
-                              await _playFromPlaylist(song, queue);
-                            },
-                            onAddToPlaylist: () => _addSongToPlaylist(song),
-                            onDelete: () => _removeSong(song),
-                            onViewArtist: () => _openArtist(song),
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 2),
+                            child: _SongRow(
+                              song: song,
+                              index: index + 1,
+                              player: widget.player,
+                              canDelete: _canEdit,
+                              onTap: () async {
+                                final queue = _queueForImmediatePlayback(song);
+                                if (!mounted || queue.isEmpty) return;
+                                await _playFromPlaylist(song, queue);
+                              },
+                              onAddToPlaylist: () => _addSongToPlaylist(song),
+                              onDelete: () => _removeSong(song),
+                              onViewArtist: () => _openArtist(song),
+                            ),
                           );
-                        },
+                        }, childCount: _filteredSongs.length),
                       ),
                     ),
                     if (_searchQuery.isEmpty)
