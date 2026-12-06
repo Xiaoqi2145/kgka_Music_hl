@@ -228,44 +228,61 @@ void showPlayQueueSheet(
   }
 
   final drawerWidth = (size.width * .38).clamp(320.0, 560.0);
-  late final OverlayEntry entry;
-  entry = OverlayEntry(
-    builder: (overlayContext) => Stack(
-      children: [
-        Positioned.fill(
-          child: GestureDetector(
-            onTap: entry.remove,
-            child: const ColoredBox(color: Colors.black54),
-          ),
-        ),
-        Align(
-          alignment: Alignment.centerRight,
-          child: Material(
-            color: Theme.of(overlayContext).colorScheme.surfaceContainerLow,
-            borderRadius: const BorderRadius.horizontal(
-              left: Radius.circular(20),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: SizedBox(
-              width: drawerWidth,
-              height: double.infinity,
-              child: SafeArea(
-                child: Column(
-                  children: [
-                    queueHeader(overlayContext, onClose: entry.remove),
-                    Expanded(
-                      child: queueList(overlayContext, dismiss: entry.remove),
-                    ),
-                  ],
+  // 宽屏下走和歌单侧边面板同一条动效：右侧滑入 + 遮罩淡入，260ms。
+  //
+  // 旧实现是 OverlayEntry 直接 insert：面板和遮罩在**同一帧**里以最终位置一
+  // 次性出现，首帧既要完成整屏列表构建 + 首屏封面解码，又要配合打开的点击手
+  // 势做一次全屏合成，中间没有任何能被渲染管线吸收的过渡帧，整段开销都压成
+  // 一次长任务。现在位移交给 SlideTransition（只改图层变换，不触发重排），
+  // 遮罩用 FadeTransition，列表内容与交互完全不变。
+  showGeneralDialog<void>(
+    context: context,
+    barrierDismissible: true,
+    barrierLabel: '关闭播放列表',
+    barrierColor: Colors.black54,
+    transitionDuration: const Duration(milliseconds: 260),
+    pageBuilder: (dialogContext, _, _) => Align(
+      alignment: Alignment.centerRight,
+      child: Material(
+        color: Theme.of(dialogContext).colorScheme.surfaceContainerLow,
+        borderRadius: const BorderRadius.horizontal(left: Radius.circular(20)),
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(
+          width: drawerWidth,
+          height: double.infinity,
+          child: SafeArea(
+            child: Column(
+              children: [
+                queueHeader(
+                  dialogContext,
+                  onClose: () => Navigator.of(dialogContext).pop(),
                 ),
-              ),
+                Expanded(
+                  child: queueList(
+                    dialogContext,
+                    dismiss: () => Navigator.of(dialogContext).pop(),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
-      ],
+      ),
     ),
+    transitionBuilder: (context, animation, secondaryAnimation, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+      );
+      return SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(1, 0),
+          end: Offset.zero,
+        ).animate(curved),
+        child: child,
+      );
+    },
   );
-  Overlay.of(context).insert(entry);
 }
 
 class _PlayQueueListView extends StatefulWidget {
