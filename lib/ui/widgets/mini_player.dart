@@ -17,18 +17,21 @@ class MiniPlayer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 只订阅「结构性」通知：换歌、播放/暂停、错误、加载态。
+    //
+    // 旧实现把 player.positionListenable 也并进来，播放时每 ~200ms 就有一次
+    // 通知，而这里重建的是整块含 BackdropFilter 的毛玻璃卡片——每次都要重新
+    // saveLayer + 18px 高斯模糊。打开侧边面板时这块毛玻璃正好被滑入的面板压
+    // 在下面，重建会连带触发整屏重绘，是打开瞬间掉帧的直接来源之一。现在进度
+    // 条单独订阅 positionListenable，卡片其余部分不再跟着进度重建。
     return AnimatedBuilder(
-      animation: Listenable.merge([player, player.positionListenable]),
+      animation: player,
       builder: (context, _) {
         final song = player.currentSong;
         if (song == null) {
           return const SizedBox.shrink();
         }
 
-        final progress = player.duration.inMilliseconds == 0
-            ? 0.0
-            : (player.position.inMilliseconds / player.duration.inMilliseconds)
-                  .clamp(0.0, 1.0);
         final colorScheme = Theme.of(context).colorScheme;
         final isDark = Theme.of(context).brightness == Brightness.dark;
 
@@ -159,13 +162,9 @@ class MiniPlayer extends StatelessWidget {
                                   ),
                                 ),
                               ),
-                              LinearProgressIndicator(
-                                value: progress,
-                                minHeight: 2,
+                              _MiniPlayerProgress(
+                                player: player,
                                 color: colorScheme.primary,
-                                backgroundColor: colorScheme.primary.withValues(
-                                  alpha: .12,
-                                ),
                               ),
                             ],
                           ),
@@ -192,6 +191,36 @@ class MiniPlayer extends StatelessWidget {
               ),
             ),
           ),
+        );
+      },
+    );
+  }
+}
+
+/// 迷你播放器底部的进度线。
+///
+/// 单独成一个部件，只订阅 [PlayerController.positionListenable]，让每秒若干次
+/// 的播放进度推进只重建这 2px 的进度条，不再带着整块毛玻璃卡片一起重绘。
+class _MiniPlayerProgress extends StatelessWidget {
+  const _MiniPlayerProgress({required this.player, required this.color});
+
+  final PlayerController player;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<Duration>(
+      valueListenable: player.positionListenable,
+      builder: (context, position, _) {
+        final duration = player.duration.inMilliseconds;
+        final progress = duration == 0
+            ? 0.0
+            : (position.inMilliseconds / duration).clamp(0.0, 1.0);
+        return LinearProgressIndicator(
+          value: progress,
+          minHeight: 2,
+          color: color,
+          backgroundColor: color.withValues(alpha: .12),
         );
       },
     );
