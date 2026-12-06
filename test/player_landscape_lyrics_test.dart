@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kgka_music_hl/models/music_models.dart';
 
@@ -10,6 +11,18 @@ class _LyricPlayer extends FakePlayer {
   final List<LyricLine> lines;
   LyricDisplayMode mode = LyricDisplayMode.lyricsWithTranslation;
   Duration? previewPosition;
+  final seekTargets = <Duration>[];
+
+  @override
+  int get seekRevision => seekTargets.length;
+
+  @override
+  Future<void> seek(Duration position) async {
+    seekTargets.add(position);
+    previewPosition = null;
+    positionListenable.value = position;
+    notifyListeners();
+  }
 
   @override
   List<LyricLine> get lyrics => lines;
@@ -44,12 +57,7 @@ List<LyricLine> _lyrics(int count) => [
     ),
 ];
 
-Rect _lyricViewport(WidgetTester tester, Finder lyric) {
-  final layout = tester
-      .element(lyric)
-      .findAncestorWidgetOfExactType<CustomMultiChildLayout>()!;
-  return tester.getRect(find.byWidget(layout));
-}
+final _lyricViewport = find.byKey(const Key('landscape-lyric-viewport'));
 
 void main() {
   const phone = Size(800, 360);
@@ -60,6 +68,7 @@ void main() {
   for (final (size, insets, minimumGap, maximumGap) in [
     (phone, const FakeViewPadding(left: 32, top: 28, bottom: 12), 28.0, 40.0),
     (tablet, const FakeViewPadding(top: 26, bottom: 18), 44.0, 68.0),
+    (kTabletLandscape, const FakeViewPadding(top: 26, bottom: 18), 44.0, 68.0),
   ]) {
     testWidgets('当前句居中，末行与进度条保留适度间距 $size', (tester) async {
       final player = _LyricPlayer(lines: _lyrics(24));
@@ -68,12 +77,15 @@ void main() {
       await pumpQuickActionPlayer(tester, size: size, fakePlayer: player);
 
       final first = find.text('Line 0');
-      final viewport = _lyricViewport(tester, first);
+      final viewport = tester.getRect(_lyricViewport);
+      final scrollViewport = tester.getRect(find.byType(SingleChildScrollView));
       final center = viewport.center.dy;
       expect(tester.getCenter(first).dy, closeTo(center, 0.5));
       final baseline = tester.getCenter(find.byType(Slider)).dy;
       player.positionListenable.value = const Duration(seconds: 8);
       await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 540));
       expect(tester.getCenter(find.text('Line 8')).dy, closeTo(center, 0.5));
 
       final lastVisible = player.lines
@@ -82,13 +94,15 @@ void main() {
           .map(tester.getRect)
           .where(
             (rect) =>
-                rect.top >= viewport.top && rect.bottom <= viewport.bottom,
+                rect.top >= scrollViewport.top &&
+                rect.bottom <= scrollViewport.bottom,
           )
           .map((rect) => rect.bottom)
           .reduce((a, b) => a > b ? a : b);
       expect(baseline - lastVisible, inInclusiveRange(minimumGap, maximumGap));
 
       player.updateScrubPreview(const Duration(seconds: 23));
+      await tester.pump();
       await tester.pump();
       expect(tester.getCenter(find.text('Line 23')).dy, closeTo(center, 0.5));
       expect(find.text('Translation 23'), findsOneWidget);
@@ -115,7 +129,6 @@ void main() {
 
     final main = find.text(longText);
     final translation = find.text('长句译文');
-    final center = _lyricViewport(tester, main).center.dy;
     final progress = tester.getTopLeft(find.byType(Slider)).dy;
     expect(tester.getSize(main).height, greaterThan(35));
     expect(tester.getBottomLeft(translation).dy, lessThan(progress));
@@ -128,8 +141,12 @@ void main() {
 
     player.changeMode(LyricDisplayMode.lyricsOnly);
     await tester.pump();
+    await tester.pump();
     expect(find.text('Romaji'), findsNothing);
-    expect(tester.getCenter(main).dy, closeTo(center, 0.5));
+    expect(
+      tester.getCenter(main).dy,
+      closeTo(tester.getCenter(_lyricViewport).dy, 0.5),
+    );
     expect(tester.getCenter(find.byType(Slider)).dy, greaterThan(progress));
     expect(tester.takeException(), isNull);
   });
@@ -170,4 +187,58 @@ void main() {
     expect(tester.getRect(find.byType(Slider)), progress);
     expect(tester.takeException(), isNull);
   });
+
+  for (final size in [phone, tablet]) {
+    testWidgets('横屏拖动后自动跟随，双击跳转，长按复制 $size', (tester) async {
+      final player = _LyricPlayer(lines: _lyrics(48));
+      final copied = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await pumpQuickActionPlayer(tester, size: size, fakePlayer: player);
+      final scroll = tester.state<ScrollableState>(find.byType(Scrollable));
+      final center = tester.getCenter(_lyricViewport);
+
+      await tester.dragFrom(center, const Offset(0, -170));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 650));
+      final browsedOffset = scroll.position.pixels;
+      expect(browsedOffset, greaterThan(120));
+
+      player.positionListenable.value = const Duration(seconds: 25);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      expect(scroll.position.pixels, closeTo(browsedOffset, 0.5));
+      expect(player.seekTargets, isEmpty);
+
+      await tester.pump(const Duration(milliseconds: 1100));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 550));
+      expect(
+        tester.getCenter(find.text('Line 25')).dy,
+        closeTo(center.dy, 0.5),
+      );
+
+      final nextLine = find.text('Line 24');
+      await tester.longPress(nextLine);
+      expect(copied, ['Line 24']);
+      expect(player.seekTargets, isEmpty);
+      await tester.tap(nextLine);
+      await tester.pump(const Duration(milliseconds: 40));
+      await tester.tap(nextLine);
+      await tester.pump();
+      await tester.pump();
+      expect(player.seekTargets, [const Duration(seconds: 24)]);
+      expect(tester.getCenter(nextLine).dy, closeTo(center.dy, 0.5));
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(tester.takeException(), isNull);
+    });
+  }
 }

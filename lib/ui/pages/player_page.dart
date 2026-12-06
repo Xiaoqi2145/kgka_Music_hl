@@ -1145,8 +1145,14 @@ class _LandscapeRightPanel extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Expanded(
-              child: _LandscapeLyricPanel(
+              child: _LyricViewport(
                 player: player,
+                songHash: player.currentSong?.hash ?? '',
+                lyrics: player.lyrics,
+                activeIndex: player.activeLyricIndex,
+                seekRevision: player.seekRevision,
+                displayMode: player.lyricDisplayMode,
+                landscape: true,
                 compact: compact || veryTight,
               ),
             ),
@@ -1166,286 +1172,6 @@ class _LandscapeRightPanel extends StatelessWidget {
         );
       },
     );
-  }
-}
-
-class _LandscapeLyricPanel extends StatefulWidget {
-  const _LandscapeLyricPanel({required this.player, required this.compact});
-
-  final PlayerController player;
-  final bool compact;
-
-  @override
-  State<_LandscapeLyricPanel> createState() => _LandscapeLyricPanelState();
-}
-
-class _LandscapeLyricPanelState extends State<_LandscapeLyricPanel>
-    with SingleTickerProviderStateMixin {
-  late final Ticker _ticker;
-  final _position = ValueNotifier(Duration.zero);
-  int _activeIndex = -1;
-
-  @override
-  void initState() {
-    super.initState();
-    _position.value = widget.player.smoothPosition;
-    _activeIndex = _activeLyricIndexFor(widget.player.lyrics, _position.value);
-    widget.player.positionListenable.addListener(_handlePositionChanged);
-    _ticker = createTicker(_onTick);
-    _syncTicker();
-  }
-
-  @override
-  void didUpdateWidget(covariant _LandscapeLyricPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.player != widget.player) {
-      oldWidget.player.positionListenable.removeListener(
-        _handlePositionChanged,
-      );
-      widget.player.positionListenable.addListener(_handlePositionChanged);
-    }
-    _position.value = widget.player.smoothPosition;
-    _activeIndex = _activeLyricIndexFor(widget.player.lyrics, _position.value);
-    _syncTicker();
-  }
-
-  void _handlePositionChanged() {
-    final player = widget.player;
-    _updatePosition(
-      player.isScrubbing
-          ? player.positionListenable.value
-          : player.smoothPosition,
-    );
-  }
-
-  @override
-  void dispose() {
-    widget.player.positionListenable.removeListener(_handlePositionChanged);
-    _ticker.dispose();
-    _position.dispose();
-    super.dispose();
-  }
-
-  void _syncTicker() {
-    final shouldTick =
-        widget.player.isPlaying && widget.player.lyrics.isNotEmpty;
-    if (shouldTick && !_ticker.isActive) {
-      _ticker.start();
-    } else if (!shouldTick && _ticker.isActive) {
-      _ticker.stop();
-    }
-  }
-
-  void _onTick(Duration elapsed) {
-    if (!widget.player.isScrubbing) {
-      _updatePosition(widget.player.smoothPosition);
-    }
-  }
-
-  void _updatePosition(Duration position) {
-    _position.value = position;
-    final index = _activeLyricIndexFor(widget.player.lyrics, position);
-    if (index != _activeIndex) {
-      setState(() => _activeIndex = index);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final player = widget.player;
-    final lyrics = player.lyrics;
-    final theme = Theme.of(context).textTheme;
-    if (lyrics.isEmpty) {
-      return Align(
-        alignment: Alignment.centerLeft,
-        child: Text(
-          player.isLoadingLyrics ? '歌词加载中...' : '暂无歌词',
-          style: theme.headlineSmall?.copyWith(
-            color: Colors.white.withValues(alpha: .82),
-            fontWeight: FontWeight.w900,
-          ),
-        ),
-      );
-    }
-
-    final activeIndex = _activeIndex.clamp(0, lyrics.length - 1);
-    final line = lyrics[activeIndex];
-    final displayMode = player.lyricDisplayMode;
-    final secondary = _secondaryLyricText(line, displayMode);
-    final activeStyle = theme.headlineMedium!.copyWith(
-      color: Colors.white,
-      fontSize: widget.compact ? 26 : 34,
-      height: 1.18,
-      fontWeight: FontWeight.w900,
-    );
-    final inactiveStyle = theme.titleLarge!.copyWith(
-      color: Colors.white.withValues(alpha: .34 * .72),
-      fontSize: widget.compact ? 18 : 24,
-      height: 1.18,
-      fontWeight: FontWeight.w800,
-    );
-    final secondaryStyle = theme.titleMedium!.copyWith(
-      color: Colors.white.withValues(alpha: .54),
-      fontSize: widget.compact ? 13 : null,
-      fontWeight: FontWeight.w700,
-    );
-    final scaler = MediaQuery.textScalerOf(context);
-    final direction = Directionality.of(context);
-    const secondaryGap = 6.0;
-    final lineGap = widget.compact ? 8.0 : 14.0;
-    final contextExtent =
-        _lineHeight(inactiveStyle, direction, scaler) + lineGap;
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final height = constraints.maxHeight;
-        if (height <= 0 || constraints.maxWidth <= 0) {
-          return const SizedBox.shrink();
-        }
-        final primaryPainter = TextPainter(
-          text: TextSpan(text: line.text, style: activeStyle),
-          textDirection: direction,
-          textScaler: scaler,
-        )..layout(maxWidth: constraints.maxWidth);
-        final primaryHeight = primaryPainter.height;
-        primaryPainter.dispose();
-        final contextCount = math.min(12, (height / contextExtent).ceil());
-        return ClipRect(
-          child: CustomMultiChildLayout(
-            delegate: _LandscapeLyricLayout(
-              primaryHeight: primaryHeight,
-              lineGap: lineGap,
-              contextCount: contextCount,
-            ),
-            children: [
-              for (var offset = -contextCount; offset <= contextCount; offset++)
-                if (offset != 0 &&
-                    activeIndex + offset >= 0 &&
-                    activeIndex + offset < lyrics.length)
-                  LayoutId(
-                    id: offset,
-                    child: Text(
-                      lyrics[activeIndex + offset].text,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: inactiveStyle,
-                    ),
-                  ),
-              LayoutId(
-                id: 0,
-                child: SingleChildScrollView(
-                  key: ObjectKey(line),
-                  primary: false,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _LyricText(
-                        line: line,
-                        active: true,
-                        position: Duration.zero,
-                        positionListenable: _position,
-                        styleOverride: activeStyle,
-                      ),
-                      if (secondary != null && secondary.isNotEmpty) ...[
-                        const SizedBox(height: secondaryGap),
-                        Text(secondary, style: secondaryStyle),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  double _lineHeight(
-    TextStyle style,
-    TextDirection direction,
-    TextScaler scaler,
-  ) {
-    final painter = TextPainter(
-      text: TextSpan(text: ' ', style: style),
-      textDirection: direction,
-      textScaler: scaler,
-    );
-    final height = painter.preferredLineHeight;
-    painter.dispose();
-    return height;
-  }
-}
-
-class _LandscapeLyricLayout extends MultiChildLayoutDelegate {
-  _LandscapeLyricLayout({
-    required this.primaryHeight,
-    required this.lineGap,
-    required this.contextCount,
-  });
-
-  final double primaryHeight;
-  final double lineGap;
-  final int contextCount;
-
-  @override
-  void performLayout(Size size) {
-    // Reserve more space above the progress bar on taller landscape layouts.
-    final extraBottomInset = ((size.height - 220) * .06).clamp(0.0, 16.0);
-    final bottomInset = 8 + extraBottomInset;
-    final bottom = math.max(0.0, size.height - bottomInset);
-    final rowConstraints = BoxConstraints.tightFor(width: size.width);
-    final active = layoutChild(0, rowConstraints.copyWith(maxHeight: bottom));
-    // Center the highlighted lyric itself. Its secondary line sits below it
-    // and only affects its position when the group would run out of room.
-    final centeredTop = (size.height - primaryHeight) / 2;
-    final activeTop = centeredTop.clamp(0.0, bottom - active.height);
-    positionChild(0, Offset(0, activeTop));
-
-    var top = activeTop;
-    for (var distance = 1; distance <= contextCount; distance++) {
-      if (hasChild(-distance)) {
-        final row = layoutChild(-distance, rowConstraints);
-        top -= lineGap + row.height;
-        positionChild(-distance, Offset(0, top >= 0 ? top : -row.height));
-      }
-    }
-
-    final spaceBelow = bottom - activeTop - active.height;
-    const minimumGap = 8.0;
-    final followingRows = <double>[];
-    var textHeight = 0.0;
-    for (var distance = 1; hasChild(distance); distance++) {
-      final row = layoutChild(distance, rowConstraints);
-      final requiredHeight = textHeight + row.height + minimumGap * distance;
-      if (distance == followingRows.length + 1 &&
-          requiredHeight <= spaceBelow) {
-        followingRows.add(row.height);
-        textHeight += row.height;
-      } else {
-        positionChild(distance, Offset(0, size.height));
-      }
-    }
-    if (followingRows.isEmpty) return;
-
-    // Tighten the following gaps when that fits another full context line.
-    final followingGap = math.min(
-      lineGap,
-      (spaceBelow - textHeight) / followingRows.length,
-    );
-    var lowerEdge = activeTop + active.height;
-    for (var i = 0; i < followingRows.length; i++) {
-      lowerEdge += followingGap;
-      positionChild(i + 1, Offset(0, lowerEdge));
-      lowerEdge += followingRows[i];
-    }
-  }
-
-  @override
-  bool shouldRelayout(_LandscapeLyricLayout oldDelegate) {
-    return primaryHeight != oldDelegate.primaryHeight ||
-        lineGap != oldDelegate.lineGap ||
-        contextCount != oldDelegate.contextCount;
   }
 }
 
@@ -2040,7 +1766,6 @@ class _LyricPlayerPageState extends State<_LyricPlayerPage>
             lyrics: widget.player.lyrics,
             activeIndex: widget.player.activeLyricIndex,
             seekRevision: widget.player.seekRevision,
-            isPreparing: widget.player.isPreparing,
             displayMode: displayMode,
             focusRequest: widget.focusRequest,
             isPageActive: widget.isPageActive,
@@ -2578,13 +2303,14 @@ class _LyricViewport extends StatefulWidget {
     required this.lyrics,
     required this.activeIndex,
     required this.seekRevision,
-    required this.isPreparing,
     required this.displayMode,
-    required this.focusRequest,
-    required this.isPageActive,
-    required this.isPageVisible,
-    required this.isPageTransitioning,
-    required this.lyricScale,
+    this.focusRequest = 0,
+    this.isPageActive = true,
+    this.isPageVisible = true,
+    this.isPageTransitioning = false,
+    this.lyricScale = 1,
+    this.landscape = false,
+    this.compact = false,
   });
 
   final PlayerController player;
@@ -2592,13 +2318,14 @@ class _LyricViewport extends StatefulWidget {
   final List<LyricLine> lyrics;
   final int activeIndex;
   final int seekRevision;
-  final bool isPreparing;
   final LyricDisplayMode displayMode;
   final int focusRequest;
   final bool isPageActive;
   final bool isPageVisible;
   final bool isPageTransitioning;
   final double lyricScale;
+  final bool landscape;
+  final bool compact;
 
   @override
   State<_LyricViewport> createState() => _LyricViewportState();
@@ -2607,6 +2334,9 @@ class _LyricViewport extends StatefulWidget {
 class _LyricViewportState extends State<_LyricViewport>
     with TickerProviderStateMixin {
   final _controller = ScrollController();
+  final _landscapePrimaryKey = GlobalKey();
+  Size? _landscapeSize;
+  TextScaler? _landscapeTextScaler;
   late final Ticker _ticker;
   late final AnimationController _lineMotionController;
   var _lineKeys = <GlobalKey>[];
@@ -2614,10 +2344,10 @@ class _LyricViewportState extends State<_LyricViewport>
   Duration _framePosition = Duration.zero;
   late final ValueNotifier<Duration> _framePositionNotifier;
   int _frameActiveIndex = -1;
+  int _landscapeLayoutIndex = -1;
   int _motionFromIndex = -1;
   int _motionToIndex = -1;
   bool _manualScrolling = false;
-  bool _autoScrolling = false;
   bool _alignmentRetryScheduled = false;
   double _scrollStretch = 0;
 
@@ -2629,6 +2359,7 @@ class _LyricViewportState extends State<_LyricViewport>
     _framePositionNotifier = ValueNotifier(_framePosition);
     widget.player.positionListenable.addListener(_handlePositionChanged);
     _frameActiveIndex = _activeIndexFor(_framePosition);
+    _landscapeLayoutIndex = _frameActiveIndex;
     _motionFromIndex = _frameActiveIndex;
     _motionToIndex = _frameActiveIndex;
     _lineMotionController =
@@ -2661,6 +2392,10 @@ class _LyricViewportState extends State<_LyricViewport>
     final nextIndex = _activeIndexFor(_framePosition);
     final focusRequested = oldWidget.focusRequest != widget.focusRequest;
     final seekChanged = oldWidget.seekRevision != widget.seekRevision;
+    final landscapeLayoutChanged =
+        widget.landscape &&
+        (oldWidget.displayMode != widget.displayMode ||
+            oldWidget.compact != widget.compact);
     final activeIndexChanged = oldWidget.activeIndex != widget.activeIndex;
     final becameActive = !oldWidget.isPageActive && widget.isPageActive;
     final transitionFinished =
@@ -2669,6 +2404,7 @@ class _LyricViewportState extends State<_LyricViewport>
         lyricsChanged ||
         focusRequested ||
         seekChanged ||
+        landscapeLayoutChanged ||
         activeIndexChanged ||
         becameActive ||
         transitionFinished) {
@@ -2683,6 +2419,7 @@ class _LyricViewportState extends State<_LyricViewport>
           lyricsChanged ||
           focusRequested ||
           seekChanged ||
+          landscapeLayoutChanged ||
           widget.player.isScrubbing;
       _setFrameState(
         position: _framePosition,
@@ -2713,7 +2450,8 @@ class _LyricViewportState extends State<_LyricViewport>
   }
 
   void _handlePositionChanged() {
-    if (!mounted || !widget.player.isScrubbing) return;
+    if (!mounted || (!widget.landscape && !widget.player.isScrubbing)) return;
+    final isScrubbing = widget.player.isScrubbing;
     final position = widget.player.positionListenable.value;
     final activeIndex = _activeIndexFor(position);
     final activeChanged = activeIndex != _frameActiveIndex;
@@ -2724,7 +2462,10 @@ class _LyricViewportState extends State<_LyricViewport>
     );
     if (activeChanged) {
       WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _syncToActive(immediate: true, resetManualScroll: true),
+        (_) => _syncToActive(
+          immediate: isScrubbing,
+          resetManualScroll: isScrubbing,
+        ),
       );
     }
   }
@@ -2790,7 +2531,8 @@ class _LyricViewportState extends State<_LyricViewport>
     required int activeIndex,
     required bool animateMotion,
   }) {
-    if (_frameActiveIndex != activeIndex) {
+    final activeChanged = _frameActiveIndex != activeIndex;
+    if (activeChanged && !widget.landscape) {
       if (animateMotion) {
         _startLineMotion(_frameActiveIndex, activeIndex);
       } else {
@@ -2799,8 +2541,15 @@ class _LyricViewportState extends State<_LyricViewport>
     }
     _framePosition = position;
     _framePositionNotifier.value = position;
-    if (_frameActiveIndex != activeIndex) {
-      setState(() => _frameActiveIndex = activeIndex);
+    final updateLandscapeLayout =
+        widget.landscape &&
+        !_manualScrolling &&
+        _landscapeLayoutIndex != activeIndex;
+    if (activeChanged || updateLandscapeLayout) {
+      setState(() {
+        _frameActiveIndex = activeIndex;
+        if (updateLandscapeLayout) _landscapeLayoutIndex = activeIndex;
+      });
     }
   }
 
@@ -2835,26 +2584,19 @@ class _LyricViewportState extends State<_LyricViewport>
       return;
     }
 
-    if ((_controller.offset - targetOffset).abs() < .5) {
+    if ((_controller.offset - targetOffset).abs() < .5 &&
+        !_controller.position.isScrollingNotifier.value) {
       return;
     }
 
-    _autoScrolling = true;
     if (animated && widget.isPageActive) {
-      _controller
-          .animateTo(
-            targetOffset,
-            duration: const Duration(milliseconds: 520),
-            curve: const _LyricScrollCurve(),
-          )
-          .whenComplete(() {
-            if (mounted) {
-              _autoScrolling = false;
-            }
-          });
+      _controller.animateTo(
+        targetOffset,
+        duration: const Duration(milliseconds: 520),
+        curve: const _LyricScrollCurve(),
+      );
     } else {
       _controller.jumpTo(targetOffset);
-      _autoScrolling = false;
     }
   }
 
@@ -2869,6 +2611,23 @@ class _LyricViewportState extends State<_LyricViewport>
       return null;
     }
     final maxScroll = _controller.position.maxScrollExtent;
+    if (widget.landscape) {
+      final primary = _landscapePrimaryKey.currentContext?.findRenderObject();
+      final size = _landscapeSize;
+      if (primary is! RenderBox || renderObject is! RenderBox || size == null) {
+        return null;
+      }
+      final usableHeight = _controller.position.viewportDimension;
+      final centeredTop = (size.height - primary.size.height) / 2;
+      final top = centeredTop.clamp(
+        0.0,
+        math.max(0.0, usableHeight - renderObject.size.height),
+      );
+      return (viewport.getOffsetToReveal(primary, 0).offset - top).clamp(
+        0.0,
+        maxScroll,
+      );
+    }
     return viewport
         .getOffsetToReveal(renderObject, .34)
         .offset
@@ -2904,32 +2663,41 @@ class _LyricViewportState extends State<_LyricViewport>
     if (_manualScrolling) {
       return;
     }
-    _framePosition = widget.player.smoothPosition;
+    _framePosition = widget.player.isScrubbing
+        ? widget.player.positionListenable.value
+        : widget.player.smoothPosition;
     final activeIndex = _activeIndexFor(_framePosition);
+    final landscapeLayoutChanged =
+        widget.landscape && activeIndex != _landscapeLayoutIndex;
     _setFrameState(
       position: _framePosition,
       activeIndex: activeIndex,
       animateMotion: !immediate,
     );
-    _alignToActive(animated: !immediate);
+    if (landscapeLayoutChanged) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _alignToActive(animated: !immediate);
+      });
+    } else {
+      _alignToActive(animated: !immediate);
+    }
   }
 
   bool _handleScrollNotification(ScrollNotification notification) {
-    if (notification.metrics.axis != Axis.vertical) {
-      return false;
-    }
-    if (_autoScrolling) {
+    if (notification.depth != 0 || notification.metrics.axis != Axis.vertical) {
       return false;
     }
 
-    if (notification is ScrollStartNotification &&
-        notification.dragDetails != null) {
+    if ((notification is ScrollStartNotification &&
+            notification.dragDetails != null) ||
+        (notification is UserScrollNotification &&
+            notification.direction != ScrollDirection.idle)) {
       _pauseAutoScroll();
     } else if (notification is ScrollUpdateNotification &&
         notification.dragDetails != null) {
-      _applyStretch(notification.scrollDelta ?? 0);
+      if (!widget.landscape) _applyStretch(notification.scrollDelta ?? 0);
       _pauseAutoScroll();
-    } else if (notification is ScrollEndNotification) {
+    } else if (notification is ScrollEndNotification && _manualScrolling) {
       _settleStretch();
       _scheduleAutoScrollResume();
     }
@@ -2953,7 +2721,7 @@ class _LyricViewportState extends State<_LyricViewport>
 
   void _pauseAutoScroll() {
     _manualScrolling = true;
-    _scheduleAutoScrollResume();
+    _resumeAutoScrollTimer?.cancel();
   }
 
   void _scheduleAutoScrollResume() {
@@ -2962,8 +2730,7 @@ class _LyricViewportState extends State<_LyricViewport>
       if (!mounted) {
         return;
       }
-      _manualScrolling = false;
-      _alignToActive(animated: true);
+      _syncToActive(immediate: false, resetManualScroll: true);
     });
   }
 
@@ -2995,6 +2762,135 @@ class _LyricViewportState extends State<_LyricViewport>
       return 0;
     }
     return ((distance - 3) * .42).clamp(0.0, 1.6).toDouble();
+  }
+
+  Widget _lyricGestures(LyricLine line, Widget child) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onDoubleTap: () => widget.player.seek(line.time),
+      onLongPress: () {
+        Clipboard.setData(ClipboardData(text: line.text));
+        Toast.success('已复制歌词');
+      },
+      child: child,
+    );
+  }
+
+  Widget _buildLandscapeLyricList(List<LyricLine> lyrics) {
+    final theme = Theme.of(context).textTheme;
+    final textScaler = MediaQuery.textScalerOf(context);
+    final compact = widget.compact;
+    final activeStyle = theme.headlineMedium!.copyWith(
+      color: Colors.white,
+      fontSize: compact ? 26 : 34,
+      height: 1.18,
+      fontWeight: FontWeight.w900,
+    );
+    final inactiveStyle = theme.titleLarge!.copyWith(
+      color: Colors.white.withValues(alpha: .34 * .72),
+      fontSize: compact ? 18 : 24,
+      height: 1.18,
+      fontWeight: FontWeight.w800,
+    );
+    final secondaryStyle = theme.titleMedium!.copyWith(
+      color: Colors.white.withValues(alpha: .54),
+      fontSize: compact ? 13 : null,
+      fontWeight: FontWeight.w700,
+    );
+
+    return LayoutBuilder(
+      key: const Key('landscape-lyric-viewport'),
+      builder: (context, constraints) {
+        final size = constraints.biggest;
+        if (size.isEmpty) return const SizedBox.shrink();
+        if (_landscapeSize != size || _landscapeTextScaler != textScaler) {
+          _landscapeSize = size;
+          _landscapeTextScaler = textScaler;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _alignToActive(animated: false);
+          });
+        }
+
+        // Keep the lower edge clear of the progress slider on taller screens.
+        final bottomInset = 8 + ((size.height - 220) * .06).clamp(0.0, 16.0);
+        final center = size.height / 2;
+        return Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _handleScrollNotification,
+            child: SingleChildScrollView(
+              controller: _controller,
+              padding: EdgeInsets.only(
+                top: center,
+                bottom: math.max(0.0, center - bottomInset),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var index = 0; index < lyrics.length; index++)
+                    Padding(
+                      padding: EdgeInsets.only(bottom: compact ? 8 : 9),
+                      child: _buildLandscapeLyricLine(
+                        index,
+                        lyrics[index],
+                        activeStyle,
+                        inactiveStyle,
+                        secondaryStyle,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildLandscapeLyricLine(
+    int index,
+    LyricLine line,
+    TextStyle activeStyle,
+    TextStyle inactiveStyle,
+    TextStyle secondaryStyle,
+  ) {
+    final active = index == _frameActiveIndex;
+    // Keep row heights steady while the user is scrolling through the lyrics.
+    final layoutActive = index == _landscapeLayoutIndex;
+    final secondary = layoutActive
+        ? _secondaryLyricText(line, widget.displayMode)
+        : null;
+    final style = (layoutActive ? activeStyle : inactiveStyle).copyWith(
+      color: active ? activeStyle.color : inactiveStyle.color,
+    );
+    return KeyedSubtree(
+      key: _lineKeys[index],
+      child: _lyricGestures(
+        line,
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (active || layoutActive)
+              RepaintBoundary(
+                key: layoutActive ? _landscapePrimaryKey : null,
+                child: _LyricText(
+                  line: line,
+                  active: active,
+                  position: _framePosition,
+                  positionListenable: active ? _framePositionNotifier : null,
+                  styleOverride: style,
+                ),
+              )
+            else
+              Text(line.text, style: inactiveStyle),
+            if (secondary != null && secondary.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(secondary, style: secondaryStyle),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildLyricList(List<LyricLine> lyrics) {
@@ -3047,18 +2943,9 @@ class _LyricViewportState extends State<_LyricViewport>
                               child: child,
                             );
                           },
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            // 双击歌词跳转播放进度
-                            onDoubleTap: () {
-                              widget.player.seek(line.time);
-                            },
-                            // 长按复制歌词
-                            onLongPress: () {
-                              Clipboard.setData(ClipboardData(text: line.text));
-                              Toast.success('已复制歌词');
-                            },
-                            child: Padding(
+                          child: _lyricGestures(
+                            line,
+                            Padding(
                               padding: const EdgeInsets.symmetric(vertical: 14),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -3113,16 +3000,21 @@ class _LyricViewportState extends State<_LyricViewport>
   Widget build(BuildContext context) {
     final lyrics = widget.lyrics;
     if (lyrics.isEmpty) {
-      return Center(
+      return Align(
+        alignment: widget.landscape ? Alignment.centerLeft : Alignment.center,
         child: Text(
           widget.player.isLoadingLyrics ? '歌词加载中...' : '暂无歌词',
           style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-            color: Colors.white,
-            fontWeight: FontWeight.w800,
+            color: widget.landscape
+                ? Colors.white.withValues(alpha: .82)
+                : Colors.white,
+            fontWeight: widget.landscape ? FontWeight.w900 : FontWeight.w800,
           ),
         ),
       );
     }
+
+    if (widget.landscape) return _buildLandscapeLyricList(lyrics);
 
     return ShaderMask(
       shaderCallback: (bounds) {
