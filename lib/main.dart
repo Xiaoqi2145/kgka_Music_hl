@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:audio_service/audio_service.dart';
@@ -24,6 +25,7 @@ import 'ui/adaptive_layout.dart';
 import 'ui/app_theme.dart';
 import 'ui/pages/app_shell.dart';
 import 'ui/pages/login_page.dart';
+import 'ui/widgets/cropped_background_image.dart';
 import 'ui/widgets/toast.dart';
 
 Future<void> main() async {
@@ -105,14 +107,15 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
     _cloudPlaybackSync = CloudPlaybackSyncService(_api, _auth);
     unawaited(_cloudPlaybackSync.restore());
     _localMusic = LocalMusicController();
-    _player = PlayerController(
-      _api,
-      widget.audioHandler,
-      cloudListening: _cloudListening,
-      cloudPlaybackSync: _cloudPlaybackSync,
-    )
-      ..downloadController = _downloads
-      ..cacheService = _cacheService;
+    _player =
+        PlayerController(
+            _api,
+            widget.audioHandler,
+            cloudListening: _cloudListening,
+            cloudPlaybackSync: _cloudPlaybackSync,
+          )
+          ..downloadController = _downloads
+          ..cacheService = _cacheService;
     _auth.onLogout = _player.clearSessionForLogout;
     // 接续上次退出时的播放会话（队列 + 当前歌曲 + 进度，不自动播放）。
     unawaited(_player.restorePlaybackSession());
@@ -325,6 +328,8 @@ class _AppBackgroundState extends State<_AppBackground> {
         final isDark = Theme.of(context).brightness == Brightness.dark;
         final overlayColor = isDark ? const Color(0xFF06070A) : Colors.white;
         final opacity = widget.themeController.backgroundOpacity;
+        final crop = widget.themeController.backgroundCrop;
+        final blur = widget.themeController.backgroundBlur;
         final mediaQuery = MediaQuery.of(context);
         final targetSize = mediaQuery.size * mediaQuery.devicePixelRatio;
         final imageProvider = _providerFor(
@@ -338,12 +343,17 @@ class _AppBackgroundState extends State<_AppBackground> {
             // 背景图层
             Positioned.fill(
               child: RepaintBoundary(
-                child: Image(
-                  image: imageProvider,
-                  fit: BoxFit.cover,
-                  gaplessPlayback: true,
-                  filterQuality: FilterQuality.low,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                child: ImageFiltered(
+                  imageFilter: ImageFilter.blur(
+                    sigmaX: blur,
+                    sigmaY: blur,
+                    tileMode: TileMode.decal,
+                  ),
+                  child: CroppedBackgroundImage(
+                    imageProvider: imageProvider,
+                    crop: crop,
+                    filterQuality: FilterQuality.medium,
+                  ),
                 ),
               ),
             ),

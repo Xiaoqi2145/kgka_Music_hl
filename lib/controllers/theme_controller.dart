@@ -6,6 +6,69 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// 背景图上的归一化裁切区域。
+///
+/// 使用比例坐标而非像素坐标，窗口旋转或尺寸变化后仍然有效。
+class BackgroundCrop {
+  const BackgroundCrop({
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+  });
+
+  static const full = BackgroundCrop(left: 0, top: 0, width: 1, height: 1);
+
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+
+  double get right => left + width;
+  double get bottom => top + height;
+
+  BackgroundCrop normalized() {
+    final normalizedWidth = width.clamp(0.05, 1.0);
+    final normalizedHeight = height.clamp(0.05, 1.0);
+    return BackgroundCrop(
+      left: left.clamp(0.0, 1.0 - normalizedWidth),
+      top: top.clamp(0.0, 1.0 - normalizedHeight),
+      width: normalizedWidth,
+      height: normalizedHeight,
+    );
+  }
+
+  List<double> toJson() => [left, top, width, height];
+
+  static BackgroundCrop? fromJson(Object? value) {
+    if (value is! List || value.length != 4) return null;
+    final values = <double>[];
+    for (final item in value) {
+      final parsed = item is num ? item.toDouble() : double.tryParse('$item');
+      if (parsed == null) return null;
+      values.add(parsed);
+    }
+    if (values.any((item) => item.isNaN || item.isInfinite)) return null;
+    return BackgroundCrop(
+      left: values[0],
+      top: values[1],
+      width: values[2],
+      height: values[3],
+    ).normalized();
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BackgroundCrop &&
+      other.left == left &&
+      other.top == top &&
+      other.width == width &&
+      other.height == height;
+
+  @override
+  int get hashCode => Object.hash(left, top, width, height);
+}
+
 /// 全局个性化设置控制器。
 ///
 /// 管理：
@@ -26,6 +89,8 @@ class ThemeController extends ChangeNotifier {
   static const _bgEnabledKey = 'theme.bg_enabled';
   static const _bgImagePathKey = 'theme.bg_image_path';
   static const _bgOpacityKey = 'theme.bg_opacity';
+  static const _bgCropKey = 'theme.bg_crop';
+  static const _bgBlurKey = 'theme.bg_blur';
   static const _landscapeEnabledKey = 'theme.landscape_enabled';
 
   /// 预设种子色列表。
@@ -44,6 +109,8 @@ class ThemeController extends ChangeNotifier {
   bool _backgroundEnabled = false;
   String? _backgroundImagePath;
   double _backgroundOpacity = 0.15;
+  BackgroundCrop _backgroundCrop = BackgroundCrop.full;
+  double _backgroundBlur = 0;
   bool _landscapeEnabled = false;
 
   bool? _lastAppliedIsTablet;
@@ -53,6 +120,8 @@ class ThemeController extends ChangeNotifier {
   bool get backgroundEnabled => _backgroundEnabled;
   String? get backgroundImagePath => _backgroundImagePath;
   double get backgroundOpacity => _backgroundOpacity;
+  BackgroundCrop get backgroundCrop => _backgroundCrop;
+  double get backgroundBlur => _backgroundBlur;
   bool get landscapeEnabled => _landscapeEnabled;
 
   /// 是否使用了非默认种子色。
@@ -72,6 +141,10 @@ class ThemeController extends ChangeNotifier {
     if (opacity != null) {
       _backgroundOpacity = opacity.clamp(0.0, 0.8);
     }
+    _backgroundCrop =
+        BackgroundCrop.fromJson(prefs.getStringList(_bgCropKey)) ??
+        BackgroundCrop.full;
+    _backgroundBlur = (prefs.getDouble(_bgBlurKey) ?? 0).clamp(0.0, 24.0);
     notifyListeners();
   }
 
@@ -150,10 +223,33 @@ class ThemeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 设置背景图裁切区域。
+  Future<void> setBackgroundCrop(BackgroundCrop crop) async {
+    final normalized = crop.normalized();
+    if (_backgroundCrop == normalized) return;
+    _backgroundCrop = normalized;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      _bgCropKey,
+      normalized.toJson().map((value) => value.toString()).toList(),
+    );
+    notifyListeners();
+  }
+
+  /// 设置背景模糊半径（0 ~ 24）。
+  Future<void> setBackgroundBlur(double blur) async {
+    final normalized = blur.clamp(0.0, 24.0);
+    if (_backgroundBlur == normalized) return;
+    _backgroundBlur = normalized;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_bgBlurKey, normalized);
+    notifyListeners();
+  }
+
   /// 从相册选择图片并复制到应用永久目录。
   ///
   /// 返回是否成功设置。
-  Future<bool> pickAndSetBackgroundImage() async {
+  Future<String?> pickBackgroundImage() async {
     // 延迟导入避免非必要平台初始化
     final ImagePicker picker = ImagePicker();
     final xFile = await picker.pickImage(
@@ -162,24 +258,63 @@ class ThemeController extends ChangeNotifier {
       maxWidth: 2560,
       maxHeight: 2560,
     );
-    if (xFile == null) return false;
+    if (xFile == null) return null;
 
     final sourceFile = File(xFile.path);
-    if (!await sourceFile.exists()) return false;
+    if (!await sourceFile.exists()) return null;
 
     // 复制到应用文档目录，避免临时文件被系统清理
     final docsDir = await getApplicationDocumentsDirectory();
     final ext = xFile.path.contains('.')
         ? xFile.path.substring(xFile.path.lastIndexOf('.'))
         : '.jpg';
-    final permanentPath = '${docsDir.path}/bg_custom$ext';
+    final permanentPath =
+        '${docsDir.path}/bg_candidate_${DateTime.now().microsecondsSinceEpoch}$ext';
     await sourceFile.copy(permanentPath);
+    return permanentPath;
+  }
+
+  /// 从相册选择图片并直接设为背景。
+  Future<bool> pickAndSetBackgroundImage() async {
+    final permanentPath = await pickBackgroundImage();
+    if (permanentPath == null) return false;
 
     await setBackgroundImagePath(permanentPath);
+    await setBackgroundCrop(BackgroundCrop.full);
     if (!_backgroundEnabled) {
       await setBackgroundEnabled(true);
     }
     return true;
+  }
+
+  /// 丢弃一张尚未应用的候选背景图。
+  Future<void> discardBackgroundImage(String path) async {
+    try {
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
+  /// 应用一张已经裁切的候选背景图，并清理旧文件。
+  Future<void> applyBackgroundImage(String path, BackgroundCrop crop) async {
+    final previousPath = _backgroundImagePath;
+    _backgroundImagePath = path;
+    _backgroundCrop = crop.normalized();
+    _backgroundEnabled = true;
+
+    final prefs = await SharedPreferences.getInstance();
+    await Future.wait([
+      prefs.setString(_bgImagePathKey, path),
+      prefs.setStringList(
+        _bgCropKey,
+        _backgroundCrop.toJson().map((value) => value.toString()).toList(),
+      ),
+      prefs.setBool(_bgEnabledKey, true),
+    ]);
+    if (previousPath != null && previousPath != path) {
+      await discardBackgroundImage(previousPath);
+    }
+    notifyListeners();
   }
 
   /// 清除自定义背景图。
@@ -194,6 +329,7 @@ class ThemeController extends ChangeNotifier {
       } catch (_) {}
     }
     await setBackgroundImagePath(null);
+    await setBackgroundCrop(BackgroundCrop.full);
     await setBackgroundEnabled(false);
   }
 }

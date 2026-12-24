@@ -1,9 +1,12 @@
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
 import '../../controllers/theme_controller.dart';
 import '../widgets/toast.dart';
+import '../widgets/cropped_background_image.dart';
+import 'background_crop_page.dart';
 
 /// 个性化设置页面：全局皮肤配色 + 自定义背景图。
 class PersonalizationSettingsPage extends StatefulWidget {
@@ -65,15 +68,28 @@ class _PersonalizationSettingsPageState
               ),
               const SizedBox(height: 24),
               // ===== 自定义背景图 =====
-              _SectionHeader(title: '全局背景图'),
+              _SectionHeader(
+                title: '全局背景',
+                trailing: tc.backgroundImagePath == null ? '未设置' : '已启用',
+              ),
               const SizedBox(height: 8),
+              if (tc.backgroundImagePath != null) ...[
+                _BackgroundPreviewCard(
+                  imagePath: tc.backgroundImagePath!,
+                  crop: tc.backgroundCrop,
+                  opacity: tc.backgroundOpacity,
+                  blur: tc.backgroundBlur,
+                  onTap: () => _showPreview(context, tc),
+                ),
+                const SizedBox(height: 12),
+              ],
               _SettingsCard(
                 children: [
                   _SettingsSwitchTile(
                     icon: Icons.image_rounded,
                     iconColor: colorScheme.primary,
                     title: '启用自定义背景',
-                    subtitle: '在所有页面上方显示自定义背景图',
+                    subtitle: '在所有页面下方显示背景图',
                     value: tc.backgroundEnabled,
                     onChanged: tc.backgroundImagePath == null
                         ? null
@@ -81,28 +97,52 @@ class _PersonalizationSettingsPageState
                   ),
                   const _SettingsDivider(),
                   _SettingsTile(
-                    icon: Icons.photo_library_rounded,
+                    icon: Icons.add_photo_alternate_rounded,
                     iconColor: colorScheme.primary,
-                    title: '选择背景图',
-                    subtitle: tc.backgroundImagePath == null
-                        ? '点击从相册选择图片'
-                        : '已选择背景图',
-                    onTap: () => _pickImage(),
+                    title: tc.backgroundImagePath == null ? '选择背景图' : '更换背景图',
+                    subtitle: '选择后进入裁切，不会拉伸变形',
+                    onTap: _pickImage,
                   ),
                   if (tc.backgroundImagePath != null) ...[
                     const _SettingsDivider(),
                     _SettingsTile(
-                      icon: Icons.visibility_rounded,
+                      icon: Icons.crop_rounded,
                       iconColor: colorScheme.primary,
-                      title: '背景预览',
-                      subtitle: '点击查看当前背景效果',
-                      onTap: () =>
-                          _showPreview(context, tc.backgroundImagePath!),
+                      title: '重新裁切',
+                      subtitle: '拖动裁切框或锁定常用比例',
+                      onTap: _recropImage,
                     ),
                     const _SettingsDivider(),
-                    _BackgroundOpacitySlider(
+                    _BackgroundSlider(
+                      icon: Icons.opacity_rounded,
+                      title: '背景可见度',
+                      valueLabel: '${(tc.backgroundOpacity * 100).round()}%',
                       value: tc.backgroundOpacity,
-                      onChanged: (v) => tc.setBackgroundOpacity(v),
+                      min: 0,
+                      max: .8,
+                      divisions: 80,
+                      onChanged: tc.setBackgroundOpacity,
+                    ),
+                    const _SettingsDivider(),
+                    _BackgroundSlider(
+                      icon: Icons.blur_on_rounded,
+                      title: '背景模糊',
+                      valueLabel: tc.backgroundBlur == 0
+                          ? '关闭'
+                          : '${tc.backgroundBlur.round()}',
+                      value: tc.backgroundBlur,
+                      min: 0,
+                      max: 24,
+                      divisions: 24,
+                      onChanged: tc.setBackgroundBlur,
+                    ),
+                    const _SettingsDivider(),
+                    _SettingsTile(
+                      icon: Icons.visibility_rounded,
+                      iconColor: colorScheme.primary,
+                      title: '全屏预览',
+                      subtitle: '查看页面内容叠加后的效果',
+                      onTap: () => _showPreview(context, tc),
                     ),
                     const _SettingsDivider(),
                     _SettingsTile(
@@ -110,18 +150,11 @@ class _PersonalizationSettingsPageState
                       iconColor: colorScheme.error,
                       title: '移除背景图',
                       titleColor: colorScheme.error,
-                      onTap: () => _confirmRemove(context),
+                      onTap: _confirmRemove,
                     ),
                   ],
                 ],
               ),
-              const SizedBox(height: 24),
-              // ===== 背景预览区域 =====
-              if (tc.backgroundImagePath != null) ...[
-                _SectionHeader(title: '当前背景预览'),
-                const SizedBox(height: 8),
-                _BackgroundPreviewCard(imagePath: tc.backgroundImagePath!),
-              ],
             ],
           );
         },
@@ -130,31 +163,69 @@ class _PersonalizationSettingsPageState
   }
 
   Future<void> _pickImage() async {
+    String? candidatePath;
     try {
-      final success = await widget.themeController.pickAndSetBackgroundImage();
+      candidatePath = await widget.themeController.pickBackgroundImage();
       if (!mounted) return;
-      if (success) {
-        Toast.success('背景图已设置');
+      if (candidatePath == null) return;
+      final crop = await Navigator.of(context).push<BackgroundCrop>(
+        MaterialPageRoute(
+          builder: (_) => BackgroundCropPage(
+            imagePath: candidatePath!,
+            initialCrop: BackgroundCrop.full,
+          ),
+          fullscreenDialog: true,
+        ),
+      );
+      if (!mounted) return;
+      if (crop == null) {
+        await widget.themeController.discardBackgroundImage(candidatePath);
+        return;
       }
+      await widget.themeController.applyBackgroundImage(candidatePath, crop);
+      if (mounted) Toast.success('背景图已更新');
     } catch (error) {
+      if (candidatePath != null) {
+        await widget.themeController.discardBackgroundImage(candidatePath);
+      }
       if (!mounted) return;
       Toast.error('选择图片失败：$error');
     }
   }
 
-  void _showPreview(BuildContext context, String path) {
+  Future<void> _recropImage() async {
+    final path = widget.themeController.backgroundImagePath;
+    if (path == null) return;
+    final crop = await Navigator.of(context).push<BackgroundCrop>(
+      MaterialPageRoute(
+        builder: (_) => BackgroundCropPage(
+          imagePath: path,
+          initialCrop: widget.themeController.backgroundCrop,
+        ),
+        fullscreenDialog: true,
+      ),
+    );
+    if (crop != null) {
+      await widget.themeController.setBackgroundCrop(crop);
+      if (mounted) Toast.success('裁切区域已更新');
+    }
+  }
+
+  void _showPreview(BuildContext context, ThemeController controller) {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => _FullBackgroundPreview(
-          imagePath: path,
-          opacity: widget.themeController.backgroundOpacity,
+          imagePath: controller.backgroundImagePath!,
+          crop: controller.backgroundCrop,
+          opacity: controller.backgroundOpacity,
+          blur: controller.backgroundBlur,
         ),
         fullscreenDialog: true,
       ),
     );
   }
 
-  Future<void> _confirmRemove(BuildContext context) async {
+  Future<void> _confirmRemove() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -238,36 +309,49 @@ class _ColorDot extends StatelessWidget {
   }
 }
 
-// ===== 背景透明度滑块 =====
+// ===== 背景参数滑块 =====
 
-class _BackgroundOpacitySlider extends StatefulWidget {
-  const _BackgroundOpacitySlider({
+class _BackgroundSlider extends StatefulWidget {
+  const _BackgroundSlider({
+    required this.icon,
+    required this.title,
+    required this.valueLabel,
     required this.value,
+    required this.min,
+    required this.max,
+    required this.divisions,
     required this.onChanged,
   });
 
+  final IconData icon;
+  final String title;
+  final String valueLabel;
   final double value;
+  final double min;
+  final double max;
+  final int divisions;
   final ValueChanged<double> onChanged;
 
   @override
-  State<_BackgroundOpacitySlider> createState() =>
-      _BackgroundOpacitySliderState();
+  State<_BackgroundSlider> createState() => _BackgroundSliderState();
 }
 
-class _BackgroundOpacitySliderState extends State<_BackgroundOpacitySlider> {
+class _BackgroundSliderState extends State<_BackgroundSlider> {
   late double _current;
 
   @override
   void initState() {
     super.initState();
-    _current = widget.value;
+    _current = widget.value.clamp(widget.min, widget.max);
   }
 
   @override
-  void didUpdateWidget(covariant _BackgroundOpacitySlider oldWidget) {
+  void didUpdateWidget(covariant _BackgroundSlider oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.value != widget.value) {
-      _current = widget.value;
+    if (oldWidget.value != widget.value ||
+        oldWidget.min != widget.min ||
+        oldWidget.max != widget.max) {
+      _current = widget.value.clamp(widget.min, widget.max);
     }
   }
 
@@ -280,11 +364,7 @@ class _BackgroundOpacitySliderState extends State<_BackgroundOpacitySlider> {
         children: [
           SizedBox(
             width: 32,
-            child: Icon(
-              Icons.opacity_rounded,
-              size: 22,
-              color: colorScheme.primary,
-            ),
+            child: Icon(widget.icon, size: 22, color: colorScheme.primary),
           ),
           const SizedBox(width: 14),
           Expanded(
@@ -294,14 +374,14 @@ class _BackgroundOpacitySliderState extends State<_BackgroundOpacitySlider> {
                 Row(
                   children: [
                     Text(
-                      '背景透明度',
+                      widget.title,
                       style: Theme.of(context).textTheme.bodyLarge?.copyWith(
                         fontWeight: FontWeight.w600,
                       ),
                     ),
                     const Spacer(),
                     Text(
-                      '${(_current * 100).round()}%',
+                      widget.valueLabel,
                       style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                         color: colorScheme.primary,
                         fontWeight: FontWeight.w800,
@@ -312,10 +392,10 @@ class _BackgroundOpacitySliderState extends State<_BackgroundOpacitySlider> {
                 const SizedBox(height: 4),
                 Slider(
                   value: _current,
-                  min: 0.0,
-                  max: 0.8,
-                  divisions: 80,
-                  label: '${(_current * 100).round()}%',
+                  min: widget.min,
+                  max: widget.max,
+                  divisions: widget.divisions,
+                  label: widget.valueLabel,
                   onChanged: (v) => setState(() => _current = v),
                   onChangeEnd: widget.onChanged,
                 ),
@@ -331,58 +411,119 @@ class _BackgroundOpacitySliderState extends State<_BackgroundOpacitySlider> {
 // ===== 背景预览卡片 =====
 
 class _BackgroundPreviewCard extends StatelessWidget {
-  const _BackgroundPreviewCard({required this.imagePath});
+  const _BackgroundPreviewCard({
+    required this.imagePath,
+    required this.crop,
+    required this.opacity,
+    required this.blur,
+    required this.onTap,
+  });
 
   final String imagePath;
+  final BackgroundCrop crop;
+  final double opacity;
+  final double blur;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(14),
-      child: SizedBox(
-        height: 160,
-        child: Stack(
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: SizedBox(
+            height: 220,
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: ImageFiltered(
+                    imageFilter: ImageFilter.blur(
+                      sigmaX: blur,
+                      sigmaY: blur,
+                      tileMode: TileMode.decal,
+                    ),
+                    child: CroppedBackgroundImage(
+                      imageProvider: FileImage(File(imagePath)),
+                      crop: crop,
+                    ),
+                  ),
+                ),
+                Positioned.fill(
+                  child: ColoredBox(
+                    color: (isDark ? const Color(0xFF06070A) : Colors.white)
+                        .withValues(alpha: 1 - opacity),
+                  ),
+                ),
+                Positioned(
+                  left: 16,
+                  top: 16,
+                  child: _PreviewChip(icon: Icons.crop_rounded, label: '已裁切'),
+                ),
+                Positioned(
+                  right: 12,
+                  top: 16,
+                  child: _PreviewChip(
+                    icon: Icons.visibility_rounded,
+                    label: '实时预览',
+                  ),
+                ),
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 14,
+                  child: Text(
+                    '背景可见度 ${(opacity * 100).round()}%'
+                    '${blur > 0 ? ' · 模糊 ${blur.round()}' : ''}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w700,
+                      shadows: const [
+                        Shadow(color: Colors.black54, blurRadius: 6),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PreviewChip extends StatelessWidget {
+  const _PreviewChip({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: .48),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Positioned.fill(
-              child: Image.file(
-                File(imagePath),
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => Container(
-                  color: colorScheme.surfaceContainerHighest,
-                  child: const Center(
-                    child: Icon(Icons.broken_image_rounded, size: 40),
-                  ),
-                ),
-              ),
-            ),
-            Positioned.fill(
-              child: ColoredBox(
-                color: (isDark ? const Color(0xFF06070A) : Colors.white)
-                    .withValues(alpha: 1 - 0.15),
-              ),
-            ),
-            Positioned(
-              left: 16,
-              bottom: 12,
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 5,
-                ),
-                decoration: BoxDecoration(
-                  color: colorScheme.primary,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  '预览效果（透明度 15%）',
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: colorScheme.onPrimary,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
+            Icon(icon, color: Colors.white, size: 15),
+            const SizedBox(width: 5),
+            Text(
+              label,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: Colors.white,
+                fontWeight: FontWeight.w700,
               ),
             ),
           ],
@@ -397,11 +538,15 @@ class _BackgroundPreviewCard extends StatelessWidget {
 class _FullBackgroundPreview extends StatelessWidget {
   const _FullBackgroundPreview({
     required this.imagePath,
+    required this.crop,
     required this.opacity,
+    required this.blur,
   });
 
   final String imagePath;
+  final BackgroundCrop crop;
   final double opacity;
+  final double blur;
 
   @override
   Widget build(BuildContext context) {
@@ -409,15 +554,24 @@ class _FullBackgroundPreview extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('背景预览')),
+      backgroundColor: Colors.transparent,
+      appBar: AppBar(
+        title: const Text('背景预览'),
+        backgroundColor: Colors.transparent,
+      ),
       body: Stack(
         children: [
           Positioned.fill(
-            child: Image.file(
-              File(imagePath),
-              fit: BoxFit.cover,
-              errorBuilder: (_, _, _) =>
-                  Container(color: colorScheme.surfaceContainerHighest),
+            child: ImageFiltered(
+              imageFilter: ImageFilter.blur(
+                sigmaX: blur,
+                sigmaY: blur,
+                tileMode: TileMode.decal,
+              ),
+              child: CroppedBackgroundImage(
+                imageProvider: FileImage(File(imagePath)),
+                crop: crop,
+              ),
             ),
           ),
           Positioned.fill(
@@ -432,27 +586,33 @@ class _FullBackgroundPreview extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(16),
+                  DecoratedBox(
                     decoration: BoxDecoration(
-                      color: colorScheme.surfaceContainer,
+                      color: colorScheme.surface.withValues(alpha: .78),
                       borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: .16),
+                      ),
                     ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '背景透明度 ${(opacity * 100).round()}%',
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w800),
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          '这是实际使用时的背景效果。内容卡片会叠加在背景图上方，透明度越高背景图越明显。',
-                          style: Theme.of(context).textTheme.bodyMedium
-                              ?.copyWith(color: colorScheme.onSurfaceVariant),
-                        ),
-                      ],
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '背景可见度 ${(opacity * 100).round()}%'
+                            '${blur > 0 ? ' · 模糊 ${blur.round()}' : ''}',
+                            style: Theme.of(context).textTheme.titleMedium
+                                ?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '图片按裁切区域等比铺满窗口，旋转或缩放窗口时不会变形。',
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(color: colorScheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],
@@ -468,21 +628,35 @@ class _FullBackgroundPreview extends StatelessWidget {
 // ===== Shared widgets (mirrors settings_page.dart style) =====
 
 class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({required this.title});
+  const _SectionHeader({required this.title, this.trailing});
 
   final String title;
+  final String? trailing;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: Text(
-        title,
-        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-          color: Theme.of(context).colorScheme.primary,
-          fontWeight: FontWeight.w800,
-          letterSpacing: 0.8,
-        ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                color: Theme.of(context).colorScheme.primary,
+                fontWeight: FontWeight.w800,
+                letterSpacing: 0.8,
+              ),
+            ),
+          ),
+          if (trailing != null)
+            Text(
+              trailing!,
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+        ],
       ),
     );
   }
