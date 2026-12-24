@@ -604,6 +604,7 @@ class PlayerController extends ChangeNotifier {
   bool isLoadingLyrics = false;
   bool addListeningTimeEnabled = true;
   AudioQuality audioQuality = AudioQuality.standard;
+  AudioQuality get playbackQuality => _committedSource?.quality ?? audioQuality;
 
   /// 是否开启音质智能切换（播放失败时自动降级重试）。
   bool smartQualityEnabled = false;
@@ -1052,10 +1053,17 @@ class PlayerController extends ChangeNotifier {
           lower = _nextLowerQuality(lower);
         }
       }
-      // 预解析地址只是第一次尝试；它失败后按音质梯度重新解析。
-      final plans = <({AudioQuality quality, bool prepared})>[
-        if (prepared != null) (quality: qualities.first, prepared: true),
-        for (final item in qualities) (quality: item, prepared: false),
+      // 首选音源失败后先试本地所有版本。智能切换只控制额外的网络请求。
+      final plans = <({AudioQuality quality, bool prepared, bool localOnly})>[
+        if (prepared != null)
+          (quality: targetQuality, prepared: true, localOnly: false),
+        (quality: targetQuality, prepared: false, localOnly: false),
+        if (downloadController != null && song.source != SongSource.local)
+          for (final item in AudioQuality.values.reversed)
+            if (item != targetQuality)
+              (quality: item, prepared: false, localOnly: true),
+        for (final item in qualities.skip(1))
+          (quality: item, prepared: false, localOnly: false),
       ];
       Object? lastError;
       var onlyEmptySources = true;
@@ -1070,9 +1078,13 @@ class PlayerController extends ChangeNotifier {
             song,
             prepared: plan.prepared ? prepared : null,
             quality: plan.quality,
-            forceNetwork: skipLocalSource,
+            localOnly: plan.localOnly,
+            forceNetwork:
+                !plan.localOnly &&
+                (skipLocalSource || plan.quality != targetQuality),
             alive: alive,
           );
+          if (resolved == null) continue;
         } catch (error) {
           if (error is _LoadSuperseded) return;
           lastError = error;
@@ -1343,11 +1355,12 @@ class PlayerController extends ChangeNotifier {
   ///
   /// 本地音源优先，其次预解析地址，最后走网络（含音质梯度）。
   /// 任何一次网络往返前后都检查意图，过期即抛 [_LoadSuperseded]。
-  Future<_ResolvedSource> _resolveSource(
+  Future<_ResolvedSource?> _resolveSource(
     Song song, {
     _PreparedNextSource? prepared,
     required AudioQuality quality,
     required bool Function(String) alive,
+    required bool localOnly,
     bool forceNetwork = false,
   }) async {
     void checkStage() {
@@ -1374,6 +1387,7 @@ class PlayerController extends ChangeNotifier {
         );
       }
     }
+    if (localOnly) return null;
     if (song.source == SongSource.local) {
       checkStage();
       return _ResolvedSource(url: song.id, quality: quality, isLocal: true);
@@ -2110,7 +2124,7 @@ class PlayerController extends ChangeNotifier {
       detail: 'stage=committed song=$key local=$localPath code=${error.code}',
     );
     try {
-      await downloadController?.invalidateLocalSource(song, audioQuality);
+      await downloadController?.invalidateLocalSource(song, playbackQuality);
     } catch (_) {}
     if (_disposed ||
         entry != currentEntryId ||
@@ -2758,6 +2772,7 @@ class PlayerController extends ChangeNotifier {
 
     _invalidateNavigation();
     final settingGeneration = _playRequestGeneration;
+    _cancelPendingPlaybackCache();
     audioQuality = quality;
     // 播放地址与音质绑定，音质变化后预解析的下一曲地址作废。
     _clearPreparedNext();
@@ -2770,7 +2785,9 @@ class PlayerController extends ChangeNotifier {
     }
     notifyListeners();
 
-    if (reloadCurrent && currentSong != null && !sameQuality) {
+    if (reloadCurrent &&
+        currentSong != null &&
+        (!sameQuality || playbackQuality != quality)) {
       await _reloadCurrentSongForQuality();
     }
   }

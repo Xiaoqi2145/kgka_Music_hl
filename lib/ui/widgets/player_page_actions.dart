@@ -256,7 +256,7 @@ List<PlayerAction> buildPlayerActions({
 extension PlayerActionTooltip on PlayerAction {
   String tooltipFor(PlayerController player) {
     return switch (id) {
-      PlayerActionId.audioQuality => '音质 · ${player.audioQuality.tierName}',
+      PlayerActionId.audioQuality => '音质 · ${player.playbackQuality.tierName}',
       PlayerActionId.audioEffects => '音效 · ${player.audioEffectsLabel}',
       _ => tooltip(player),
     };
@@ -285,7 +285,7 @@ SongSheetAction playerActionToSheetAction(
         title: '音质',
         subtitleBuilder: (_) => Align(
           alignment: isGrid ? Alignment.center : Alignment.centerLeft,
-          child: AudioQualityBadge(quality: player.audioQuality),
+          child: AudioQualityBadge(quality: player.playbackQuality),
         ),
         isGrid: isGrid,
         onTap: tap,

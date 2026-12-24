@@ -60,6 +60,8 @@ class FakePlayer extends ChangeNotifier implements PlayerController {
       LyricDisplayMode.lyricsWithTranslation;
   @override
   AudioQuality audioQuality = AudioQuality.standard;
+  @override
+  AudioQuality get playbackQuality => audioQuality;
   bool? reloadCurrentForQuality;
 
   @override

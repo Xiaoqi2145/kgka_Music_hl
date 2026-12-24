@@ -460,6 +460,7 @@ class _CachedDownloadController extends DownloadController {
   _CachedDownloadController(MusicApi api, this.cachedHashes)
     : super(DownloadService(), api);
   final Set<String> cachedHashes;
+  Set<AudioQuality> cachedQualities = AudioQuality.values.toSet();
 
   /// 置 false 模拟「预解析之后、消费之前缓存索引条目消失」（文件仍在磁盘）。
   bool cacheAvailable = true;
@@ -477,7 +478,10 @@ class _CachedDownloadController extends DownloadController {
   ({String path, LoudnessData? loudness})? localSourceFor(
     Song song,
     AudioQuality quality,
-  ) => cacheAvailable && cachedHashes.contains(song.hash)
+  ) =>
+      cacheAvailable &&
+          cachedHashes.contains(song.hash) &&
+          cachedQualities.contains(quality)
       ? (path: '/tmp/${song.hash}.flac', loudness: null)
       : null;
   @override
@@ -683,6 +687,65 @@ void main() {
       expect(controller.errorMessage, isNull);
     },
   );
+
+  for (final smart in [false, true]) {
+    test(
+      'offline fallback preserves lossless preference (smart=$smart)',
+      () async {
+        await setup();
+        await controller.setAudioQuality(AudioQuality.lossless);
+        await controller.setSmartQualityEnabled(smart);
+        final downloads = _SavedDownloadController(api);
+        controller.downloadController = downloads;
+        addTearDown(downloads.dispose);
+        api.failures.add(b.hash);
+        api.requests.clear();
+        await controller.playSong(b);
+        expect(controller.currentSong, b);
+        expect(controller.playbackQuality, AudioQuality.high);
+        expect(controller.audioQuality, AudioQuality.lossless);
+        expect(api.requests, [b.hash]);
+        expect(controller.errorMessage, isNull);
+      },
+    );
+  }
+
+  test('standard cache works offline and lossless resumes online', () async {
+    await setup();
+    await controller.setAudioQuality(AudioQuality.lossless);
+    final downloads = _CachedDownloadController(api, {'B'})
+      ..cachedQualities = {AudioQuality.standard};
+    controller.downloadController = downloads;
+    addTearDown(downloads.dispose);
+    await controller.setVolumeNormalizationEnabled(false);
+    api.failures.add('B');
+    await controller.next();
+    expect(controller.currentSong, b);
+    expect(controller.playbackQuality, AudioQuality.standard);
+    expect(downloads.activePath, '/tmp/B.flac');
+    expect(controller.audioQuality, AudioQuality.lossless);
+    expect(controller.errorMessage, isNull);
+    api.failures.clear();
+    await controller.setAudioQuality(
+      AudioQuality.lossless,
+      reloadCurrent: true,
+    );
+    expect(controller.playbackQuality, AudioQuality.lossless);
+    expect(downloads.activePath, isNull);
+  });
+
+  test('offline playback chooses highest available alternative', () async {
+    await setup();
+    final downloads = _CachedDownloadController(api, {'B'})
+      ..cachedQualities = {AudioQuality.high, AudioQuality.lossless};
+    controller.downloadController = downloads;
+    addTearDown(downloads.dispose);
+    api.failures.add('B');
+    await controller.playSong(b);
+    expect(controller.audioQuality, AudioQuality.standard);
+    expect(controller.playbackQuality, AudioQuality.lossless);
+    expect(controller.currentSong, b);
+  });
 
   void tail() {
     handler.audioPlayer.emitNative(

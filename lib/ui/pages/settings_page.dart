@@ -463,7 +463,7 @@ class SettingsPage extends StatelessWidget {
       subtitle: '新播放的歌曲会使用这个音质',
     );
     if (quality == null) return;
-    await player.setAudioQuality(quality);
+    await player.setAudioQuality(quality, reloadCurrent: true);
   }
 
   Future<void> _selectDownloadNaming(BuildContext context) async {

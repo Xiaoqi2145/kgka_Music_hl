@@ -78,6 +78,7 @@ class _QuickActionSlot extends StatelessWidget {
     final button = switch (action.id) {
       PlayerActionId.audioQuality => AudioQualityMenuButton(
         selected: player.audioQuality,
+        playing: player.playbackQuality,
         enabled: !editing,
         onSelected: onQualitySelected,
       ),

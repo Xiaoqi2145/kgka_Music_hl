@@ -224,8 +224,17 @@ Future<void> _applyAudioQuality(
   PlayerController player,
   AudioQuality quality,
 ) async {
-  if (quality == player.audioQuality) return;
+  if (quality == player.audioQuality && quality == player.playbackQuality) {
+    return;
+  }
   await player.setAudioQuality(quality, reloadCurrent: true);
+  if (player.audioQuality != quality) return;
+  if (player.playbackQuality != quality) {
+    Toast.success(
+      '当前播放${player.playbackQuality.tierName}音质，首选音质为${quality.tierName}',
+    );
+    return;
+  }
   Toast.success('已切换到 ${quality.tierName}音质');
 }
 

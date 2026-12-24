@@ -58,11 +58,13 @@ class AudioQualityMenuButton extends StatelessWidget {
     super.key,
     required this.selected,
     required this.enabled,
+    this.playing,
     required this.onSelected,
   });
 
   final AudioQuality selected;
   final bool enabled;
+  final AudioQuality? playing;
   final ValueChanged<AudioQuality> onSelected;
 
   @override
@@ -92,12 +94,14 @@ class AudioQualityMenuButton extends StatelessWidget {
           ),
       ],
       builder: (context, controller, _) => IconButton(
-        tooltip: '音质 · ${selected.tierName}',
+        tooltip: '音质 · ${(playing ?? selected).tierName}',
         padding: EdgeInsets.zero,
         onPressed: enabled
             ? () => controller.isOpen ? controller.close() : controller.open()
             : null,
-        icon: ExcludeSemantics(child: AudioQualityBadge(quality: selected)),
+        icon: ExcludeSemantics(
+          child: AudioQualityBadge(quality: playing ?? selected),
+        ),
       ),
     );
   }
