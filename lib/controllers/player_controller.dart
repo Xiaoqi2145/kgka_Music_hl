@@ -355,6 +355,10 @@ class PlayerController extends ChangeNotifier {
       sessionId,
     ) {
       _androidAudioSessionId = sessionId;
+      if (sessionId != null && sessionId > 0) {
+        final waiting = _startupSession;
+        if (waiting != null && !waiting.isCompleted) waiting.complete();
+      }
       unawaited(_refreshEqualizerConfig());
       unawaited(_applyEqualizer());
       unawaited(_applyBassBoost());
@@ -644,6 +648,8 @@ class PlayerController extends ChangeNotifier {
   int seekRevision = 0;
   int? _androidAudioSessionId;
   int _volumeNormApplySerial = 0;
+  Completer<void>? _startupSession;
+  int? _bypassBoostGeneration;
   final _loudnessLookup = LoudnessLookup();
   final _hydratingLoudness = <String, Future<void>>{};
 
@@ -1110,6 +1116,15 @@ class PlayerController extends ChangeNotifier {
         );
         // ── replace：暂停与替换原子完成，进入临界区后不再放弃 ──
         try {
+          // 与解码器加载并行补取旧缓存缺失的响度，绝不等待网络。
+          if (resolved.isLocal &&
+              resolved.loudness?.canNormalize != true &&
+              volumeNormalizationEnabled) {
+            _retainMetadataWindow(
+              loadingKey: _loudnessKey(song, resolved.quality),
+            );
+            _restoreLocalLoudness(song, resolved.quality, resolved.loudness);
+          }
           await _replaceCommittedSource(
             song,
             resolved,
@@ -1214,6 +1229,13 @@ class PlayerController extends ChangeNotifier {
         committed.isLocal ? committed.url : null,
       );
       _committedLocalPath = committed.isLocal ? committed.url : null;
+      await _prepareStartupGain('transition');
+      // commit 会使原 intent 失效。等待设备确认期间仍须尊重暂停和切歌。
+      if (_disposed ||
+          serial != _loadSerial ||
+          generation != _playRequestGeneration) {
+        return;
+      }
       isPreparing = false;
       _preparingSongKey = null;
       notifyListeners();
@@ -1229,7 +1251,6 @@ class PlayerController extends ChangeNotifier {
         );
         if (fm != null) _replenishPersonalFm();
       }
-      unawaited(_applyVolumeNormalization(reason: 'transition'));
       final networkUrl = committed.networkUrl;
       if (networkUrl != null) {
         _schedulePlaybackCache(
@@ -1238,8 +1259,6 @@ class PlayerController extends ChangeNotifier {
           networkUrl,
           loudness: committed.loudness,
         );
-      } else {
-        _restoreLocalLoudness(song, committed.quality, committed.loudness);
       }
     } catch (error) {
       if (!alive('failure')) return;
@@ -1524,12 +1543,17 @@ class PlayerController extends ChangeNotifier {
         'load_recovered',
         detail: 'positionMs=${restoreProgress.inMilliseconds}',
       );
-      if (resume && checkpoint.playing) {
+      final recoveryGeneration = _playRequestGeneration;
+      await _prepareStartupGain('recover');
+      if (resume &&
+          checkpoint.playing &&
+          !_disposed &&
+          serial == _loadSerial &&
+          recoveryGeneration == _playRequestGeneration) {
         unawaited(
           _audioHandler.play().catchError((Object error, StackTrace stack) {}),
         );
       }
-      unawaited(_applyVolumeNormalization(reason: 'recover'));
     } on _LoadSuperseded {
       return;
     } catch (error) {
@@ -1546,22 +1570,21 @@ class PlayerController extends ChangeNotifier {
 
   String _metadataSongKey(Song song) => '${song.source.name}:${_songKey(song)}';
 
-  void _retainMetadataWindow() {
+  void _retainMetadataWindow({String? loadingKey}) {
     final songs = <Song>[?_metadataPrevious, ?_metadataCurrent, ?_metadataNext];
     final identities = songs.map(_metadataSongKey).toSet();
     _metadataQualities.removeWhere((key, _) => !identities.contains(key));
     _retainedLyricKeys = songs.map(_lyricKey).toSet();
     _lyricMemory.removeWhere((key, _) => !_retainedLyricKeys.contains(key));
-    _loudnessLookup.retainKeys(
-      songs
-          .map(
-            (song) => _loudnessKey(
-              song,
-              _metadataQualities[_metadataSongKey(song)] ?? audioQuality,
-            ),
-          )
-          .toSet(),
-    );
+    _loudnessLookup.retainKeys({
+      ?loadingKey,
+      ...songs.map(
+        (song) => _loudnessKey(
+          song,
+          _metadataQualities[_metadataSongKey(song)] ?? audioQuality,
+        ),
+      ),
+    });
   }
 
   String _loudnessKey(Song song, AudioQuality quality) =>
@@ -2493,6 +2516,8 @@ class PlayerController extends ChangeNotifier {
         fm: armed.fm,
         fmNatural: true,
       );
+      // 原生已经过界，立即下发增益，不等待旧子源摘除。
+      unawaited(_applyVolumeNormalization(reason: 'native_boundary'));
       final promotedEntry = currentEntryId;
       // 提交之后才摘除已播完的首个子源，回到单子源。
       final promoted = await _audioHandler.promoteArmedNext();
@@ -2523,7 +2548,6 @@ class PlayerController extends ChangeNotifier {
           loudness: armed.loudness,
         );
       }
-      unawaited(_applyVolumeNormalization(reason: 'native_boundary'));
       // 无缝程度的关键数字：armedLeadMs 是「武装 → 过界」的提前量（越大说明
       // 下一曲准备得越早）；boundaryHandleMs 是 Dart 侧提交+摘除耗时。
       // 声学接缝仍需 AudioTrack 时间戳，这两个数字只证明状态机没有拖后腿。
@@ -3797,12 +3821,45 @@ class PlayerController extends ChangeNotifier {
 
   // ── 音量均衡 ──
 
+  Future<void> _prepareStartupGain(String reason) async {
+    final entry = currentEntryId;
+    final serial = _loadSerial;
+    final data = _playbackLoudness.applicableData;
+    // 仅提升路径需要 Android 会话。会话迟到时保留本次旁路，避免首拍后突然变响。
+    if (_volNormService.enabled &&
+        defaultTargetPlatform == TargetPlatform.android &&
+        (_volNormService.computeGainDb(data) ?? 0) > 0.5 &&
+        (_androidAudioSessionId ?? audioPlayer.androidAudioSessionId ?? 0) <=
+            0) {
+      final waiting = _startupSession = Completer<void>();
+      await waiting.future.timeout(
+        const Duration(milliseconds: 24),
+        onTimeout: () {},
+      );
+      if (identical(_startupSession, waiting)) _startupSession = null;
+      if (_disposed || entry != currentEntryId || serial != _loadSerial) return;
+      if ((_androidAudioSessionId ?? audioPlayer.androidAudioSessionId ?? 0) <=
+          0) {
+        _bypassBoostGeneration = _playbackLoudness.generation;
+      }
+    }
+    // 仅设备通道异常时使用上限，正常路径收到确认即播放。
+    await _applyVolumeNormalization(reason: reason, beforePlay: true).timeout(
+      const Duration(milliseconds: 80),
+      onTimeout: () {
+        if (!_disposed && entry == currentEntryId) {
+          debugPrint('[KA Music][volume-norm] startup acknowledgement timeout');
+        }
+      },
+    );
+  }
+
   /// 为当前曲目应用音量均衡增益。
   Future<void> _applyVolumeNormalization({
-    bool retryIfSessionPending = true,
+    bool beforePlay = false,
     String reason = 'request',
   }) async {
-    if (_disposed || isPreparing) return;
+    if (_disposed || (isPreparing && !beforePlay)) return;
     final serial = ++_volumeNormApplySerial;
     final generation = _playbackLoudness.generation;
     final sourceKey = _playbackLoudness.key;
@@ -3818,16 +3875,20 @@ class PlayerController extends ChangeNotifier {
     }
     // Only admitted metadata, never the cache directly: late responses must
     // not sneak in via session callbacks after the startup window closes.
-    final loudness = _playbackLoudness.applicableData;
+    final loudness = _bypassBoostGeneration == generation
+        ? null
+        : _playbackLoudness.applicableData;
     final sessionId =
         _androidAudioSessionId ?? audioPlayer.androidAudioSessionId;
-    final gainDb = loudness == null
-        ? null
-        : _volNormService.computeGainDb(loudness);
 
     debugPrint(
       '[KA Music][volume-norm] request key=$sourceKey generation=$generation serial=$serial reason=$reason session=$sessionId lufs=${loudness?.lufs}',
     );
+    // 音量和 Android 增强器使用不同通道。衰减不必等待增强器释放。
+    _normalizationVolume = _volNormService.playbackVolume(loudness);
+    final volumeAck = _applyPlaybackVolume().catchError((Object error) {
+      debugPrint('[KA Music][volume-norm] volume apply failed: $error');
+    });
     final gainLinear = await _volNormService.applyForTrack(
       audioSessionId: sessionId,
       loudness: loudness,
@@ -3845,45 +3906,17 @@ class PlayerController extends ChangeNotifier {
     if (loudness != null && _playbackLoudness.applicableData == null) {
       // The native queue may have outlived the admission window. Reconcile to
       // bypass, including clearing any enhancer left by the previous source.
-      unawaited(_applyVolumeNormalization(retryIfSessionPending: false));
+      unawaited(_applyVolumeNormalization(reason: 'expired'));
       return;
     }
 
-    // 衰减路径（gain < 1.0）通过 just_audio 音量处理；提升路径交给原生增强器。
-    _normalizationVolume =
-        _volNormService.enabled && loudness != null && gainLinear < 1.0
-        ? gainLinear
-        : 1.0;
-    try {
-      debugPrint(
-        '[KA Music][volume-norm] volume_requested key=$sourceKey generation=$generation serial=$serial gain=$_normalizationVolume elapsedMs=${watch.elapsedMilliseconds}',
-      );
-      await _applyPlaybackVolume();
-      if (isCurrent()) {
-        debugPrint(
-          '[KA Music][volume-norm] volume_ack key=$sourceKey generation=$generation serial=$serial gain=$_normalizationVolume elapsedMs=${watch.elapsedMilliseconds}',
-        );
-      }
-      if (isCurrent() && loudness != null && gainLinear != 1.0) {
-        _playbackLoudness.markApplied(generation);
-      }
-    } catch (error) {
-      debugPrint('[KA Music][volume-norm] volume apply failed: $error');
-    }
-
-    if (retryIfSessionPending &&
-        _volNormService.enabled &&
-        loudness != null &&
-        gainDb != null &&
-        gainDb > 0.5 &&
-        (sessionId == null || sessionId <= 0)) {
-      unawaited(
-        Future<void>.delayed(const Duration(milliseconds: 250)).then((_) async {
-          if (isCurrent()) {
-            await _applyVolumeNormalization(retryIfSessionPending: false);
-          }
-        }),
-      );
+    await volumeAck;
+    if (!isCurrent()) return;
+    debugPrint(
+      '[KA Music][volume-norm] volume_ack key=$sourceKey generation=$generation serial=$serial gain=$_normalizationVolume elapsedMs=${watch.elapsedMilliseconds}',
+    );
+    if (loudness != null && gainLinear != 1.0) {
+      _playbackLoudness.markApplied(generation);
     }
   }
 

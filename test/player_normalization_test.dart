@@ -20,6 +20,7 @@ import 'package:kgka_music_hl/services/playback_phase.dart';
 
 class _Player implements AudioPlayer {
   final volumes = <double>[];
+  Completer<void>? volumeGate;
   @override
   ProcessingState processingState = ProcessingState.idle;
   @override
@@ -81,7 +82,7 @@ class _Player implements AudioPlayer {
   }
 
   @override
-  int? get androidAudioSessionId => 42;
+  int? androidAudioSessionId = 42;
   @override
   Stream<Duration> get positionStream => positions.stream;
   @override
@@ -100,6 +101,7 @@ class _Player implements AudioPlayer {
   @override
   Future<void> setVolume(double volume) async {
     volumes.add(volume);
+    await volumeGate?.future;
   }
 
   @override
@@ -746,6 +748,124 @@ void main() {
     expect(controller.playbackQuality, AudioQuality.lossless);
     expect(controller.currentSong, b);
   });
+
+  test('first play waits for attenuation acknowledgement', () async {
+    await setup();
+    final gate = handler.audioPlayer.volumeGate = Completer<void>();
+    final playing = controller.playSong(b);
+    await drain();
+    expect(handler.audioPlayer.volumes.last, closeTo(0.398107, 0.00001));
+    expect(handler.plays, 1);
+    gate.complete();
+    await playing;
+    expect(handler.plays, 2);
+  });
+
+  test('pause while waiting for gain cancels startup', () async {
+    await setup();
+    final gate = handler.audioPlayer.volumeGate = Completer<void>();
+    final playing = controller.playSong(b);
+    await drain();
+    await handler.pause();
+    gate.complete();
+    await playing;
+    expect(handler.plays, 1);
+  });
+
+  test('cached track uses metadata arriving during decoder load', () async {
+    await setup();
+    final downloads = _LocalHitDownloadController(api);
+    controller.downloadController = downloads;
+    addTearDown(downloads.dispose);
+    final gate = handler.loadGate = Completer<void>();
+    final playing = controller.playSong(b);
+    await drain();
+    expect(api.requests.where((hash) => hash == 'B'), hasLength(1));
+    expect(handler.plays, 1);
+    gate.complete();
+    await playing;
+    expect(handler.audioPlayer.volumes.last, closeTo(0.398107, 0.00001));
+    expect(handler.plays, 2);
+  });
+
+  test(
+    'a missing Android session does not cause a delayed first boost',
+    () async {
+      await setup();
+      handler.audioPlayer.androidAudioSessionId = null;
+      final calls = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(effects, (call) async {
+        calls.add(call.method);
+        return null;
+      });
+      api.responses['B'] = Completer<PlayUrl>()
+        ..complete(
+          const PlayUrl(
+            url: 'https://example.invalid/b.mp3',
+            hash: 'B',
+            loudness: LoudnessData(lufs: -20),
+          ),
+        );
+      await controller.playSong(b);
+      expect(handler.plays, 2);
+      handler.audioPlayer.androidAudioSessionId = 43;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(calls, isNot(contains('enableLoudnessEnhancer')));
+    },
+  );
+
+  test('boost is acknowledged before play', () async {
+    await setup();
+    final gate = Completer<void>();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(effects, (call) async {
+      if (call.method == 'enableLoudnessEnhancer') await gate.future;
+      return null;
+    });
+    api.responses['B'] = Completer<PlayUrl>()
+      ..complete(
+        const PlayUrl(
+          url: 'https://example.invalid/b.mp3',
+          hash: 'B',
+          loudness: LoudnessData(lufs: -20),
+        ),
+      );
+    final playing = controller.playSong(b);
+    await drain();
+    expect(handler.plays, 1);
+    gate.complete();
+    await playing;
+    expect(handler.plays, 2);
+    expect(handler.audioPlayer.volumes.last, 1);
+  });
+
+  test(
+    'late cache loudness waits for replay instead of changing the opening',
+    () async {
+      await setup();
+      final downloads = _LocalHitDownloadController(api);
+      controller.downloadController = downloads;
+      addTearDown(downloads.dispose);
+      final response = api.responses['B'] = Completer<PlayUrl>();
+      await controller.playSong(b);
+      expect(handler.audioPlayer.volumes.last, 1);
+      final count = handler.audioPlayer.volumes.length;
+      response.complete(
+        const PlayUrl(
+          url: 'https://example.invalid/b.mp3',
+          hash: 'B',
+          loudness: LoudnessData(lufs: -6),
+        ),
+      );
+      await drain();
+      expect(handler.audioPlayer.volumes, hasLength(count));
+      await controller.playSong(b);
+      expect(handler.audioPlayer.volumes.last, closeTo(0.398107, 0.00001));
+    },
+  );
 
   void tail() {
     handler.audioPlayer.emitNative(

@@ -89,6 +89,16 @@ class VolumeNormalizationService {
     return gain.clamp(0.1, 3.0);
   }
 
+  /// 与原生增强器共用同一旁路阈值，播放前即可同步确定播放器音量。
+  static const _thresholdDb = 0.5;
+
+  double playbackVolume(LoudnessData? data) {
+    if (!enabled) return 1.0;
+    final gain = computeGainLinear(data);
+    if (gain == null || gain >= 1.0) return 1.0;
+    return 20.0 * math.log(gain) / math.ln10 < -_thresholdDb ? gain : 1.0;
+  }
+
   /// 计算增益并转换为分贝值。
   double? computeGainDb(LoudnessData? data) {
     final linear = computeGainLinear(data);
@@ -146,7 +156,7 @@ class VolumeNormalizationService {
 
     final gainDb = 20.0 * math.log(gainLinear) / math.ln10;
 
-    if (gainDb > 0.5) {
+    if (gainDb > _thresholdDb) {
       // ── 提升路径：LoudnessEnhancer ──
       if (!kIsWeb &&
           defaultTargetPlatform == TargetPlatform.android &&
@@ -167,7 +177,7 @@ class VolumeNormalizationService {
         await _disableNativeEnhancer();
         return 1.0;
       }
-    } else if (gainDb < -0.5) {
+    } else if (gainDb < -_thresholdDb) {
       // ── 衰减路径：通过音量级联 ──
       await _disableNativeEnhancer();
     } else {
