@@ -1,7 +1,10 @@
-import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
+
+import '../widgets/cropped_background_image.dart';
 
 import '../../controllers/theme_controller.dart';
 
@@ -11,9 +14,13 @@ class BackgroundCropPage extends StatefulWidget {
     super.key,
     required this.imagePath,
     required this.initialCrop,
+    this.opacity = 0.15,
+    this.blur = 0,
   });
 
   final String imagePath;
+  final double opacity;
+  final double blur;
   final BackgroundCrop initialCrop;
 
   @override
@@ -29,7 +36,11 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
     (label: '16:9', value: 16 / 9),
   ];
 
-  ui.Image? _image;
+  ImageInfo? _frame;
+  ui.Image? get _image => _frame?.image;
+  ImageStream? _stream;
+  late final ImageStreamListener _listener;
+  bool _failed = false;
   late BackgroundCrop _crop;
   double? _selectedRatio;
   _CropHandle? _activeHandle;
@@ -42,26 +53,65 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
     _loadImage();
   }
 
-  Future<void> _loadImage() async {
-    try {
-      final bytes = await File(widget.imagePath).readAsBytes();
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
-      if (!mounted) {
-        frame.image.dispose();
-        return;
-      }
-      setState(() => _image = frame.image);
-    } catch (_) {
-      if (mounted) setState(() => _image = null);
-    }
+  void _loadImage() {
+    final stream = WallpaperSurface.providerFor(
+      widget.imagePath,
+    ).resolve(ImageConfiguration.empty);
+    _stream = stream;
+    _listener = ImageStreamListener(
+      (info, _) {
+        if (!mounted || _stream != stream) {
+          info.dispose();
+          return;
+        }
+        _detach();
+        setState(() => _frame = info);
+      },
+      onError: (_, _) {
+        if (!mounted || _stream != stream) return;
+        _detach();
+        setState(() => _failed = true);
+      },
+    );
+    stream.addListener(_listener);
+  }
+
+  void _detach() {
+    _stream?.removeListener(_listener);
+    _stream = null;
   }
 
   @override
   void dispose() {
-    _image?.dispose();
+    _detach();
+    _frame?.dispose();
     super.dispose();
+  }
+
+  void _preview() {
+    showDialog<void>(
+      context: context,
+      useSafeArea: false,
+      builder: (context) => Dialog.fullscreen(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            WallpaperSurface(
+              path: widget.imagePath,
+              crop: _crop,
+              opacity: widget.opacity,
+              blur: widget.blur,
+            ),
+            SafeArea(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: CloseButton(onPressed: () => Navigator.pop(context)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Rect _calculateImageRect(Size viewport, ui.Image image) {
@@ -178,7 +228,7 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
         0.0,
         availableWidth,
       );
-      final minWidth = minimum * normalizedRatio;
+      final minWidth = minimum * math.max(1.0, normalizedRatio);
       if (maxWidth < minWidth) return;
       final proposedWidth = (pointer.dx - anchorX) * directionX;
       final proposedHeight = (pointer.dy - anchorY) * directionY;
@@ -206,13 +256,12 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
       final normalizedRatio = ratio / (image.width / image.height);
       final currentArea = _crop.width * _crop.height;
       final maxWidth = normalizedRatio >= 1 ? 1.0 : normalizedRatio;
-      final maxHeight = maxWidth / normalizedRatio;
-      var width = (currentArea * normalizedRatio).clamp(0.08, maxWidth);
-      var height = width / normalizedRatio;
-      if (height > maxHeight) {
-        height = maxHeight;
-        width = height * normalizedRatio;
-      }
+      final minWidth = .08 * math.max(1.0, normalizedRatio);
+      final width = math
+          .sqrt(currentArea * normalizedRatio)
+          .clamp(math.min(minWidth, maxWidth), maxWidth)
+          .toDouble();
+      final height = width / normalizedRatio;
       _crop = BackgroundCrop(
         left: _crop.left + (_crop.width - width) / 2,
         top: _crop.top + (_crop.height - height) / 2,
@@ -240,6 +289,11 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
         title: const Text('裁切背景'),
         actions: [
           IconButton(
+            tooltip: "全屏预览",
+            onPressed: _image == null ? null : _preview,
+            icon: const Icon(Icons.visibility_outlined),
+          ),
+          IconButton(
             tooltip: '重置',
             onPressed: _reset,
             icon: const Icon(Icons.restart_alt_rounded),
@@ -247,7 +301,9 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: FilledButton.icon(
-              onPressed: () => Navigator.of(context).pop(_crop),
+              onPressed: _image == null
+                  ? null
+                  : () => Navigator.of(context).pop(_crop),
               icon: const Icon(Icons.check_rounded, size: 18),
               label: const Text('应用'),
             ),
@@ -257,7 +313,14 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
       body: Column(
         children: [
           Expanded(
-            child: _image == null
+            child: _failed
+                ? const Center(
+                    child: Text(
+                      "无法读取背景图片，请返回重新选择",
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                  )
+                : _image == null
                 ? const Center(
                     child: CircularProgressIndicator(color: Colors.white),
                   )
@@ -270,6 +333,7 @@ class _BackgroundCropPageState extends State<BackgroundCropPage> {
                       _imageRect = _calculateImageRect(viewport, _image!);
                       return GestureDetector(
                         behavior: HitTestBehavior.opaque,
+                        dragStartBehavior: DragStartBehavior.down,
                         onPanStart: _onPanStart,
                         onPanUpdate: _onPanUpdate,
                         onPanEnd: (_) => _activeHandle = null,

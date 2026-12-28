@@ -1,6 +1,4 @@
 import 'dart:async';
-import 'dart:io';
-import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:audio_service/audio_service.dart';
@@ -234,140 +232,27 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
 ///
 /// 当用户启用了自定义背景图时，在所有页面内容下方显示背景图，
 /// 并叠加半透明遮罩（由 [ThemeController.backgroundOpacity] 控制）。
-class _AppBackground extends StatefulWidget {
-  const _AppBackground({required this.themeController, required this.child});
 
+class _AppBackground extends StatelessWidget {
+  const _AppBackground({required this.themeController, required this.child});
   final ThemeController themeController;
   final Widget child;
-
-  @override
-  State<_AppBackground> createState() => _AppBackgroundState();
-}
-
-class _AppBackgroundState extends State<_AppBackground> {
-  ImageProvider<Object>? _imageProvider;
-  String? _imageCacheKey;
-  ImageStream? _liveImageStream;
-  ImageStreamListener? _liveImageListener;
-  String? _liveImageKey;
-
-  ImageProvider<Object> _providerFor(
-    String path,
-    int cacheWidth,
-    int cacheHeight,
-  ) {
-    final key = '$path@$cacheWidth*$cacheHeight';
-    if (_imageProvider != null && _imageCacheKey == key) {
-      return _imageProvider!;
-    }
-
-    final provider = ResizeImage.resizeIfNeeded(
-      cacheWidth,
-      cacheHeight,
-      FileImage(File(path)),
-    );
-    _imageProvider = provider;
-    _imageCacheKey = key;
-    _keepImageAlive(provider, key);
-    return provider;
-  }
-
-  void _keepImageAlive(ImageProvider<Object> provider, String key) {
-    if (_liveImageKey == key) return;
-    _releaseLiveImage();
-
-    final listener = ImageStreamListener(
-      (imageInfo, _) => imageInfo.dispose(),
-      onError: (_, _) {},
-    );
-
-    try {
-      final stream = provider.resolve(createLocalImageConfiguration(context));
-      _liveImageStream = stream;
-      _liveImageListener = listener;
-      _liveImageKey = key;
-      stream.addListener(listener);
-    } catch (_) {
-      _liveImageStream = null;
-      _liveImageListener = null;
-      _liveImageKey = null;
-    }
-  }
-
-  void _releaseLiveImage() {
-    final stream = _liveImageStream;
-    final listener = _liveImageListener;
-    if (stream != null && listener != null) {
-      stream.removeListener(listener);
-    }
-    _liveImageStream = null;
-    _liveImageListener = null;
-    _liveImageKey = null;
-  }
-
-  @override
-  void dispose() {
-    _releaseLiveImage();
-    super.dispose();
-  }
-
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: widget.themeController,
-      child: widget.child,
-      builder: (context, child) {
-        final path = widget.themeController.backgroundImagePath;
-        final enabled = widget.themeController.backgroundEnabled;
-
-        if (!enabled || path == null) {
-          _releaseLiveImage();
-          return child ?? const SizedBox.shrink();
-        }
-
-        final isDark = Theme.of(context).brightness == Brightness.dark;
-        final overlayColor = isDark ? const Color(0xFF06070A) : Colors.white;
-        final opacity = widget.themeController.backgroundOpacity;
-        final crop = widget.themeController.backgroundCrop;
-        final blur = widget.themeController.backgroundBlur;
-        final mediaQuery = MediaQuery.of(context);
-        final targetSize = mediaQuery.size * mediaQuery.devicePixelRatio;
-        final imageProvider = _providerFor(
-          path,
-          targetSize.width.ceil(),
-          targetSize.height.ceil(),
-        );
-
-        return Stack(
-          children: [
-            // 背景图层
-            Positioned.fill(
-              child: RepaintBoundary(
-                child: ImageFiltered(
-                  imageFilter: ImageFilter.blur(
-                    sigmaX: blur,
-                    sigmaY: blur,
-                    tileMode: TileMode.decal,
-                  ),
-                  child: CroppedBackgroundImage(
-                    imageProvider: imageProvider,
-                    crop: crop,
-                    filterQuality: FilterQuality.medium,
-                  ),
-                ),
-              ),
-            ),
-            // 半透明遮罩（opacity 越大遮罩越透明，背景图越明显）
-            Positioned.fill(
-              child: ColoredBox(
-                color: overlayColor.withValues(alpha: 1.0 - opacity),
-              ),
-            ),
-            // 页面内容
-            child ?? const SizedBox.shrink(),
-          ],
-        );
-      },
+    final path = themeController.backgroundImagePath;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (themeController.backgroundEnabled && path != null)
+          WallpaperSurface(
+            path: path,
+            crop: themeController.backgroundCrop,
+            opacity: themeController.backgroundOpacity,
+            blur: themeController.backgroundBlur,
+            onError: () => themeController.backgroundFailed(path),
+          ),
+        child,
+      ],
     );
   }
 }

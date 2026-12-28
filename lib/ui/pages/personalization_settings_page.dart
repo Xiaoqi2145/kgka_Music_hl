@@ -1,6 +1,3 @@
-import 'dart:io';
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 
 import '../../controllers/theme_controller.dart';
@@ -55,7 +52,42 @@ class _PersonalizationSettingsPageState
                       }).toList(),
                     ),
                   ),
-                  if (tc.hasCustomSeedColor) ...[
+                  if (tc.backgroundImagePath != null) ...[
+                    const _SettingsDivider(),
+                    _SettingsSwitchTile(
+                      icon: Icons.palette_outlined,
+                      iconColor: colorScheme.primary,
+                      title: '跟随壁纸配色',
+                      subtitle: tc.analyzingBackground
+                          ? '正在分析裁切区域…'
+                          : !tc.backgroundEnabled
+                          ? '背景已关闭，当前使用手动配色'
+                          : tc.suggestedColors.isEmpty
+                          ? '未找到合适的颜色，使用手动配色'
+                          : '自动使用首选色，点选色块可固定配色',
+                      value: tc.followBackground,
+                      onChanged: tc.setFollowBackground,
+                    ),
+                    if (tc.suggestedColors.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 14),
+                        child: Wrap(
+                          spacing: 14,
+                          runSpacing: 12,
+                          children: [
+                            for (final (index, color)
+                                in tc.suggestedColors.indexed)
+                              _ColorDot(
+                                color: color,
+                                label: index == 0 ? '首选色' : '推荐 ${index + 1}',
+                                selected: tc.seedColor == color,
+                                onTap: () => tc.setSeedColor(color),
+                              ),
+                          ],
+                        ),
+                      ),
+                  ],
+                  if (tc.hasCustomSeedColor || tc.followBackground) ...[
                     const _SettingsDivider(),
                     _SettingsTile(
                       icon: Icons.refresh_rounded,
@@ -70,9 +102,18 @@ class _PersonalizationSettingsPageState
               // ===== 自定义背景图 =====
               _SectionHeader(
                 title: '全局背景',
-                trailing: tc.backgroundImagePath == null ? '未设置' : '已启用',
+                trailing: tc.backgroundImagePath == null
+                    ? '未设置'
+                    : tc.backgroundEnabled
+                    ? '已启用'
+                    : '已关闭',
               ),
               const SizedBox(height: 8),
+              if (tc.backgroundError)
+                const ListTile(
+                  leading: Icon(Icons.broken_image_outlined),
+                  title: Text('背景图片无法读取，已恢复默认背景，请重新选择图片。'),
+                ),
               if (tc.backgroundImagePath != null) ...[
                 _BackgroundPreviewCard(
                   imagePath: tc.backgroundImagePath!,
@@ -163,6 +204,7 @@ class _PersonalizationSettingsPageState
   }
 
   Future<void> _pickImage() async {
+    final controller = widget.themeController;
     String? candidatePath;
     try {
       candidatePath = await widget.themeController.pickBackgroundImage();
@@ -171,6 +213,8 @@ class _PersonalizationSettingsPageState
       final crop = await Navigator.of(context).push<BackgroundCrop>(
         MaterialPageRoute(
           builder: (_) => BackgroundCropPage(
+            opacity: widget.themeController.backgroundOpacity,
+            blur: widget.themeController.backgroundBlur,
             imagePath: candidatePath!,
             initialCrop: BackgroundCrop.full,
           ),
@@ -178,18 +222,17 @@ class _PersonalizationSettingsPageState
         ),
       );
       if (!mounted) return;
-      if (crop == null) {
-        await widget.themeController.discardBackgroundImage(candidatePath);
-        return;
-      }
+      if (crop == null) return;
       await widget.themeController.applyBackgroundImage(candidatePath, crop);
-      if (mounted) Toast.success('背景图已更新');
+      if (mounted && !controller.backgroundError) Toast.success('背景图已更新');
     } catch (error) {
-      if (candidatePath != null) {
-        await widget.themeController.discardBackgroundImage(candidatePath);
-      }
       if (!mounted) return;
       Toast.error('选择图片失败：$error');
+    } finally {
+      if (candidatePath != null &&
+          candidatePath != controller.backgroundImagePath) {
+        await controller.discardBackgroundImage(candidatePath);
+      }
     }
   }
 
@@ -199,6 +242,8 @@ class _PersonalizationSettingsPageState
     final crop = await Navigator.of(context).push<BackgroundCrop>(
       MaterialPageRoute(
         builder: (_) => BackgroundCropPage(
+          opacity: widget.themeController.backgroundOpacity,
+          blur: widget.themeController.backgroundBlur,
           imagePath: path,
           initialCrop: widget.themeController.backgroundCrop,
         ),
@@ -207,7 +252,9 @@ class _PersonalizationSettingsPageState
     );
     if (crop != null) {
       await widget.themeController.setBackgroundCrop(crop);
-      if (mounted) Toast.success('裁切区域已更新');
+      if (mounted && !widget.themeController.backgroundError) {
+        Toast.success('裁切区域已更新');
+      }
     }
   }
 
@@ -293,7 +340,13 @@ class _ColorDot extends StatelessWidget {
               ],
             ),
             child: selected
-                ? const Icon(Icons.check_rounded, color: Colors.white, size: 24)
+                ? Icon(
+                    Icons.check_rounded,
+                    color: color.computeLuminance() > .179
+                        ? Colors.black
+                        : Colors.white,
+                    size: 24,
+                  )
                 : null,
           ),
           const SizedBox(height: 6),
@@ -427,8 +480,6 @@ class _BackgroundPreviewCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -441,22 +492,11 @@ class _BackgroundPreviewCard extends StatelessWidget {
             child: Stack(
               children: [
                 Positioned.fill(
-                  child: ImageFiltered(
-                    imageFilter: ImageFilter.blur(
-                      sigmaX: blur,
-                      sigmaY: blur,
-                      tileMode: TileMode.decal,
-                    ),
-                    child: CroppedBackgroundImage(
-                      imageProvider: FileImage(File(imagePath)),
-                      crop: crop,
-                    ),
-                  ),
-                ),
-                Positioned.fill(
-                  child: ColoredBox(
-                    color: (isDark ? const Color(0xFF06070A) : Colors.white)
-                        .withValues(alpha: 1 - opacity),
+                  child: WallpaperSurface(
+                    path: imagePath,
+                    crop: crop,
+                    opacity: opacity,
+                    blur: blur,
                   ),
                 ),
                 Positioned(
@@ -551,9 +591,9 @@ class _FullBackgroundPreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return Scaffold(
+      extendBodyBehindAppBar: true,
       backgroundColor: Colors.transparent,
       appBar: AppBar(
         title: const Text('背景预览'),
@@ -562,22 +602,11 @@ class _FullBackgroundPreview extends StatelessWidget {
       body: Stack(
         children: [
           Positioned.fill(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(
-                sigmaX: blur,
-                sigmaY: blur,
-                tileMode: TileMode.decal,
-              ),
-              child: CroppedBackgroundImage(
-                imageProvider: FileImage(File(imagePath)),
-                crop: crop,
-              ),
-            ),
-          ),
-          Positioned.fill(
-            child: ColoredBox(
-              color: (isDark ? const Color(0xFF06070A) : Colors.white)
-                  .withValues(alpha: 1 - opacity),
+            child: WallpaperSurface(
+              path: imagePath,
+              crop: crop,
+              opacity: opacity,
+              blur: blur,
             ),
           ),
           SafeArea(

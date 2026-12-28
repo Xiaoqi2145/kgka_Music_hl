@@ -1,173 +1,137 @@
+import 'dart:io';
 import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
-
 import '../../controllers/theme_controller.dart';
 
-/// 按归一化裁切区域绘制背景图，并始终保持原始宽高比。
-class CroppedBackgroundImage extends StatefulWidget {
+/// 统一设置预览、裁切预览和全局壁纸的解码、裁切与叠色。
+class WallpaperSurface extends StatelessWidget {
+  const WallpaperSurface({
+    super.key,
+    required this.path,
+    required this.crop,
+    required this.opacity,
+    required this.blur,
+    this.onError,
+  });
+  final String path;
+  final BackgroundCrop crop;
+  final double opacity;
+  final double blur;
+  final VoidCallback? onError;
+
+  static ImageProvider<Object> providerFor(String path) => ResizeImage(
+    FileImage(File(path)),
+    width: 3072,
+    height: 3072,
+    policy: ResizeImagePolicy.fit,
+  );
+
+  // Limit only extreme channels after compositing, not the visibility slider.
+  static ColorFilter contrastGuard(Brightness brightness) =>
+      brightness == Brightness.dark
+      ? const ColorFilter.mode(Color(0xFF696969), BlendMode.darken)
+      : const ColorFilter.mode(Color(0xFF888888), BlendMode.lighten);
+
+  @override
+  Widget build(BuildContext context) {
+    final base = Theme.of(context).brightness == Brightness.dark
+        ? const Color(0xFF06070A)
+        : Colors.white;
+    return RepaintBoundary(
+      child: ColorFiltered(
+        colorFilter: contrastGuard(Theme.of(context).brightness),
+        child: ColoredBox(
+          color: base,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              ClipRect(
+                child: ImageFiltered(
+                  enabled: blur > 0,
+                  imageFilter: ui.ImageFilter.blur(
+                    sigmaX: blur,
+                    sigmaY: blur,
+                    tileMode: TileMode.clamp,
+                  ),
+                  child: CroppedBackgroundImage(
+                    imageProvider: providerFor(path),
+                    crop: crop,
+                    onError: onError,
+                  ),
+                ),
+              ),
+              ColoredBox(
+                color: base.withValues(alpha: 1 - opacity.clamp(0.0, 1.0)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 使用 Image 管理流监听与帧句柄，先按原图比例裁切，再等比适配目标。
+class CroppedBackgroundImage extends StatelessWidget {
   const CroppedBackgroundImage({
     super.key,
     required this.imageProvider,
     required this.crop,
     this.fit = BoxFit.cover,
     this.filterQuality = FilterQuality.medium,
+    this.onError,
   });
-
   final ImageProvider<Object> imageProvider;
   final BackgroundCrop crop;
   final BoxFit fit;
   final FilterQuality filterQuality;
-
-  @override
-  State<CroppedBackgroundImage> createState() => _CroppedBackgroundImageState();
-}
-
-class _CroppedBackgroundImageState extends State<CroppedBackgroundImage> {
-  ImageStream? _stream;
-  ImageStreamListener? _listener;
-  ui.Image? _image;
-  Object? _error;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _resolveImage();
-  }
-
-  @override
-  void didUpdateWidget(covariant CroppedBackgroundImage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.imageProvider != widget.imageProvider) {
-      _resolveImage();
-    }
-  }
-
-  void _resolveImage() {
-    final oldStream = _stream;
-    final oldListener = _listener;
-    if (oldStream != null && oldListener != null) {
-      oldStream.removeListener(oldListener);
-    }
-
-    final stream = widget.imageProvider.resolve(
-      createLocalImageConfiguration(context),
-    );
-    final listener = ImageStreamListener(
-      (info, _) {
-        if (!mounted) {
-          info.dispose();
-          return;
-        }
-        setState(() {
-          _image = info.image;
-          _error = null;
-        });
-      },
-      onError: (error, _) {
-        if (mounted) setState(() => _error = error);
-      },
-    );
-    _stream = stream;
-    _listener = listener;
-    stream.addListener(listener);
-  }
-
-  @override
-  void dispose() {
-    final stream = _stream;
-    final listener = _listener;
-    if (stream != null && listener != null) {
-      stream.removeListener(listener);
-    }
-    super.dispose();
-  }
+  final VoidCallback? onError;
 
   @override
   Widget build(BuildContext context) {
-    final image = _image;
-    if (image == null) {
-      return _error == null ? const SizedBox.shrink() : const SizedBox.shrink();
-    }
-    return CustomPaint(
-      painter: _CroppedBackgroundPainter(
-        image: image,
-        crop: widget.crop,
-        fit: widget.fit,
-        filterQuality: widget.filterQuality,
+    final area = crop.normalized();
+    double align(double start, double extent) =>
+        extent == 1 ? 0 : 2 * start / (1 - extent) - 1;
+    return FittedBox(
+      fit: fit,
+      clipBehavior: Clip.hardEdge,
+      child: ClipRect(
+        child: Align(
+          alignment: Alignment(
+            align(area.left, area.width),
+            align(area.top, area.height),
+          ),
+          widthFactor: area.width,
+          heightFactor: area.height,
+          child: Image(
+            key: ValueKey(imageProvider),
+            image: imageProvider,
+            filterQuality: filterQuality,
+            errorBuilder: (context, error, stack) =>
+                _LoadFailure(onError: onError),
+          ),
+        ),
       ),
-      size: Size.infinite,
     );
   }
 }
 
-class _CroppedBackgroundPainter extends CustomPainter {
-  const _CroppedBackgroundPainter({
-    required this.image,
-    required this.crop,
-    required this.fit,
-    required this.filterQuality,
-  });
-
-  final ui.Image image;
-  final BackgroundCrop crop;
-  final BoxFit fit;
-  final FilterQuality filterQuality;
-
+class _LoadFailure extends StatefulWidget {
+  const _LoadFailure({this.onError});
+  final VoidCallback? onError;
   @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty) return;
-    final imageWidth = image.width.toDouble();
-    final imageHeight = image.height.toDouble();
-    final source = Rect.fromLTWH(
-      crop.left * imageWidth,
-      crop.top * imageHeight,
-      crop.width * imageWidth,
-      crop.height * imageHeight,
-    );
-    final sourceAspect = source.width / source.height;
-    final targetAspect = size.width / size.height;
+  State<_LoadFailure> createState() => _LoadFailureState();
+}
 
-    late final Rect destination;
-    if (fit == BoxFit.contain) {
-      final scale = (size.width / source.width).clamp(
-        0.0,
-        size.height / source.height,
-      );
-      final width = source.width * scale;
-      final height = source.height * scale;
-      destination = Rect.fromLTWH(
-        (size.width - width) / 2,
-        (size.height - height) / 2,
-        width,
-        height,
-      );
-    } else {
-      final scale = targetAspect > sourceAspect
-          ? size.width / source.width
-          : size.height / source.height;
-      final width = source.width * scale;
-      final height = source.height * scale;
-      destination = Rect.fromLTWH(
-        (size.width - width) / 2,
-        (size.height - height) / 2,
-        width,
-        height,
-      );
-    }
-
-    canvas.drawImageRect(
-      image,
-      source,
-      destination,
-      Paint()..filterQuality = filterQuality,
-    );
+class _LoadFailureState extends State<_LoadFailure> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onError?.call();
+    });
   }
 
   @override
-  bool shouldRepaint(covariant _CroppedBackgroundPainter oldDelegate) =>
-      oldDelegate.image != image ||
-      oldDelegate.crop != crop ||
-      oldDelegate.fit != fit ||
-      oldDelegate.filterQuality != filterQuality;
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

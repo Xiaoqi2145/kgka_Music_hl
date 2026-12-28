@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../services/background_palette.dart';
 
 /// 背景图上的归一化裁切区域。
 ///
@@ -77,9 +80,20 @@ class BackgroundCrop {
 ///
 /// 通过 SharedPreferences 持久化，通过 ChangeNotifier 驱动 UI 重建。
 class ThemeController extends ChangeNotifier {
-  ThemeController() {
+  ThemeController({
+    Future<List<Color>> Function(String, Rect) analyze = backgroundPalette,
+  }) : _analyze = analyze {
     _instance = this;
   }
+
+  final Future<List<Color>> Function(String, Rect) _analyze;
+  int _generation = 0;
+  bool _disposed = false;
+  bool _followBackground = false;
+  bool _backgroundError = false;
+  bool _analyzingBackground = false;
+  List<Color> _suggestedColors = const [];
+  static const _followKey = 'theme.follow_background';
 
   static ThemeController? _instance;
   static ThemeController get instance => _instance!;
@@ -116,7 +130,14 @@ class ThemeController extends ChangeNotifier {
   bool? _lastAppliedIsTablet;
   bool? _lastAppliedLandscapeEnabled;
 
-  Color get seedColor => _seedColor;
+  Color get seedColor =>
+      _followBackground && _backgroundEnabled && _suggestedColors.isNotEmpty
+      ? _suggestedColors.first
+      : _seedColor;
+  List<Color> get suggestedColors => _suggestedColors;
+  bool get followBackground => _followBackground;
+  bool get analyzingBackground => _analyzingBackground;
+  bool get backgroundError => _backgroundError;
   bool get backgroundEnabled => _backgroundEnabled;
   String? get backgroundImagePath => _backgroundImagePath;
   double get backgroundOpacity => _backgroundOpacity;
@@ -125,17 +146,20 @@ class ThemeController extends ChangeNotifier {
   bool get landscapeEnabled => _landscapeEnabled;
 
   /// 是否使用了非默认种子色。
-  bool get hasCustomSeedColor => _seedColor != const Color(0xFF1478FF);
+  bool get hasCustomSeedColor => seedColor != const Color(0xFF1478FF);
 
   /// 加载持久化设置。
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
+    if (_disposed) return;
+    _followBackground = prefs.getBool(_followKey) ?? false;
     final colorValue = prefs.getInt(_seedColorKey);
     if (colorValue != null) {
       _seedColor = Color(colorValue);
     }
     _backgroundEnabled = prefs.getBool(_bgEnabledKey) ?? false;
     _backgroundImagePath = prefs.getString(_bgImagePathKey);
+    if (_backgroundImagePath == null) _backgroundEnabled = false;
     _landscapeEnabled = prefs.getBool(_landscapeEnabledKey) ?? false;
     final opacity = prefs.getDouble(_bgOpacityKey);
     if (opacity != null) {
@@ -145,16 +169,59 @@ class ThemeController extends ChangeNotifier {
         BackgroundCrop.fromJson(prefs.getStringList(_bgCropKey)) ??
         BackgroundCrop.full;
     _backgroundBlur = (prefs.getDouble(_bgBlurKey) ?? 0).clamp(0.0, 24.0);
+    unawaited(_refreshPalette());
+  }
+
+  Future<void> _refreshPalette({bool failed = false}) async {
+    final generation = ++_generation;
+    final path = _backgroundImagePath;
+    final crop = _backgroundCrop;
+    _backgroundError = failed;
+    _suggestedColors = const [];
+    _analyzingBackground = path != null;
+    notifyListeners();
+    if (path == null) return;
+    try {
+      final colors = await _analyze(
+        path,
+        Rect.fromLTWH(crop.left, crop.top, crop.width, crop.height),
+      );
+      if (generation != _generation) return;
+      _suggestedColors = List.unmodifiable(colors);
+    } catch (_) {
+      if (generation == _generation) await backgroundFailed(path);
+      return;
+    }
+    _analyzingBackground = false;
     notifyListeners();
   }
 
-  /// 设置全局种子色。
-  Future<void> setSeedColor(Color color) async {
-    if (_seedColor == color) return;
-    _seedColor = color;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_seedColorKey, color.toARGB32());
+  @override
+  void dispose() {
+    _disposed = true;
+    _generation++;
+    super.dispose();
+  }
+
+  Future<void> setFollowBackground(bool value) async {
+    if (_followBackground == value) return;
+    _followBackground = value;
     notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_followKey, _followBackground);
+  }
+
+  /// 手动色独立持久化，取色任务只更新推荐列表。
+  Future<void> setSeedColor(Color color) async {
+    if (_seedColor == color && !_followBackground) return;
+    _followBackground = false;
+    _seedColor = color;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await Future.wait([
+      prefs.setInt(_seedColorKey, _seedColor.toARGB32()),
+      prefs.setBool(_followKey, _followBackground),
+    ]);
   }
 
   /// 开启/关闭自定义背景图。
@@ -204,16 +271,11 @@ class ThemeController extends ChangeNotifier {
   }
 
   /// 设置背景图路径（null 表示清除）。
-  Future<void> setBackgroundImagePath(String? path) async {
-    _backgroundImagePath = path;
-    final prefs = await SharedPreferences.getInstance();
-    if (path != null) {
-      await prefs.setString(_bgImagePathKey, path);
-    } else {
-      await prefs.remove(_bgImagePathKey);
-    }
-    notifyListeners();
-  }
+  Future<void> setBackgroundImagePath(String? path) => _updateBackground(
+    path,
+    BackgroundCrop.full,
+    enabled: path != null && _backgroundEnabled,
+  );
 
   /// 设置背景透明度（0.0 ~ 0.8，值越大背景越明显）。
   Future<void> setBackgroundOpacity(double opacity) async {
@@ -227,13 +289,11 @@ class ThemeController extends ChangeNotifier {
   Future<void> setBackgroundCrop(BackgroundCrop crop) async {
     final normalized = crop.normalized();
     if (_backgroundCrop == normalized) return;
-    _backgroundCrop = normalized;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      _bgCropKey,
-      normalized.toJson().map((value) => value.toString()).toList(),
+    await _updateBackground(
+      _backgroundImagePath,
+      normalized,
+      enabled: _backgroundEnabled,
     );
-    notifyListeners();
   }
 
   /// 设置背景模糊半径（0 ~ 24）。
@@ -279,12 +339,8 @@ class ThemeController extends ChangeNotifier {
     final permanentPath = await pickBackgroundImage();
     if (permanentPath == null) return false;
 
-    await setBackgroundImagePath(permanentPath);
-    await setBackgroundCrop(BackgroundCrop.full);
-    if (!_backgroundEnabled) {
-      await setBackgroundEnabled(true);
-    }
-    return true;
+    await applyBackgroundImage(permanentPath, BackgroundCrop.full);
+    return !_backgroundError;
   }
 
   /// 丢弃一张尚未应用的候选背景图。
@@ -298,39 +354,55 @@ class ThemeController extends ChangeNotifier {
   /// 应用一张已经裁切的候选背景图，并清理旧文件。
   Future<void> applyBackgroundImage(String path, BackgroundCrop crop) async {
     final previousPath = _backgroundImagePath;
+    await _updateBackground(path, crop, enabled: true);
+    if (previousPath != null && previousPath != _backgroundImagePath) {
+      await discardBackgroundImage(previousPath);
+    }
+  }
+
+  Future<void> _updateBackground(
+    String? path,
+    BackgroundCrop crop, {
+    required bool enabled,
+    bool failed = false,
+  }) async {
     _backgroundImagePath = path;
     _backgroundCrop = crop.normalized();
-    _backgroundEnabled = true;
+    _backgroundEnabled = enabled;
+    await Future.wait([_saveBackground(), _refreshPalette(failed: failed)]);
+  }
 
+  Future<void> _saveBackground() async {
     final prefs = await SharedPreferences.getInstance();
+    final path = _backgroundImagePath;
     await Future.wait([
-      prefs.setString(_bgImagePathKey, path),
+      path == null
+          ? prefs.remove(_bgImagePathKey)
+          : prefs.setString(_bgImagePathKey, path),
       prefs.setStringList(
         _bgCropKey,
         _backgroundCrop.toJson().map((value) => value.toString()).toList(),
       ),
-      prefs.setBool(_bgEnabledKey, true),
+      prefs.setBool(_bgEnabledKey, _backgroundEnabled),
     ]);
-    if (previousPath != null && previousPath != path) {
-      await discardBackgroundImage(previousPath);
-    }
-    notifyListeners();
   }
 
-  /// 清除自定义背景图。
+  Future<void> backgroundFailed(String path) async {
+    if (_disposed || path != _backgroundImagePath) return;
+    await _updateBackground(
+      null,
+      BackgroundCrop.full,
+      enabled: false,
+      failed: true,
+    );
+  }
+
   Future<void> clearBackgroundImage() async {
     final path = _backgroundImagePath;
-    if (path != null) {
-      try {
-        final file = File(path);
-        if (await file.exists()) {
-          await file.delete();
-        }
-      } catch (_) {}
-    }
     await setBackgroundImagePath(null);
-    await setBackgroundCrop(BackgroundCrop.full);
-    await setBackgroundEnabled(false);
+    if (path != null && path != _backgroundImagePath) {
+      await discardBackgroundImage(path);
+    }
   }
 }
 

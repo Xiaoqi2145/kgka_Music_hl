@@ -57,34 +57,12 @@ class AppTheme {
     bool transparentBackground = false,
   }) {
     final isDark = brightness == Brightness.dark;
-    final scheme =
-        ColorScheme.fromSeed(
-          seedColor: seedColor,
-          brightness: brightness,
-        ).copyWith(
-          primary: isDark ? _lighten(seedColor, 0.18) : seedColor,
-          secondary: musicRed,
-          tertiary: const Color(0xFF24C768),
-          surface: isDark ? const Color(0xFF0B0C10) : Colors.white,
-          surfaceContainerLowest: isDark
-              ? const Color(0xFF06070A)
-              : Colors.white,
-          surfaceContainer: isDark
-              ? const Color(0xFF151820)
-              : const Color(0xFFF4F7FB),
-          surfaceContainerHighest: isDark
-              ? const Color(0xFF202430)
-              : const Color(0xFFEFF5FF),
-          onSurface: isDark ? Colors.white : const Color(0xFF080B12),
-          onSurfaceVariant: isDark
-              ? const Color(0xFFB0B8C6)
-              : const Color(0xFF6F7785),
-          outline: isDark ? const Color(0xFF4D5668) : const Color(0xFFD2DAE7),
-          outlineVariant: isDark
-              ? const Color(0xFF303747)
-              : const Color(0xFFE7EDF7),
-        );
-
+    // Keep Material tone pairs together, including primary/onPrimary.
+    final scheme = ColorScheme.fromSeed(
+      seedColor: seedColor,
+      brightness: brightness,
+      contrastLevel: transparentBackground ? .5 : 0,
+    );
     return ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
@@ -141,9 +119,7 @@ class AppTheme {
       appBarTheme: AppBarTheme(
         centerTitle: false,
         elevation: 0,
-        backgroundColor: transparentBackground
-            ? Colors.transparent
-            : Colors.transparent,
+        backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
         foregroundColor: scheme.onSurface,
       ),
@@ -168,7 +144,7 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: isDark ? const Color(0xFF171A22) : Colors.white,
+        fillColor: scheme.surfaceContainerLow,
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide.none,
@@ -185,10 +161,5 @@ class AppTheme {
         ),
       ),
     );
-  }
-
-  /// 将颜色向白色方向提亮。
-  static Color _lighten(Color color, [double amount = 0.2]) {
-    return Color.lerp(color, Colors.white, amount) ?? color;
   }
 }
