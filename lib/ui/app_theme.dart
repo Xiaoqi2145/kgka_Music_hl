@@ -32,22 +32,26 @@ class AppTheme {
   static ThemeData light({
     Color? seedColor,
     bool transparentBackground = false,
+    bool wallpaperColors = false,
   }) {
     return _theme(
       Brightness.light,
       seedColor: seedColor ?? blue,
       transparentBackground: transparentBackground,
+      wallpaperColors: wallpaperColors,
     );
   }
 
   static ThemeData dark({
     Color? seedColor,
     bool transparentBackground = false,
+    bool wallpaperColors = false,
   }) {
     return _theme(
       Brightness.dark,
       seedColor: seedColor ?? blue,
       transparentBackground: transparentBackground,
+      wallpaperColors: wallpaperColors,
     );
   }
 
@@ -55,14 +59,43 @@ class AppTheme {
     Brightness brightness, {
     Color seedColor = blue,
     bool transparentBackground = false,
+    bool wallpaperColors = false,
   }) {
     final isDark = brightness == Brightness.dark;
     // Keep Material tone pairs together, including primary/onPrimary.
-    final scheme = ColorScheme.fromSeed(
+    final generated = ColorScheme.fromSeed(
       seedColor: seedColor,
       brightness: brightness,
-      contrastLevel: transparentBackground ? .5 : 0,
+      contrastLevel: wallpaperColors && transparentBackground ? .5 : 0,
     );
+    // Manual presets preserve the original accent and neutral surfaces.
+    final scheme = wallpaperColors
+        ? generated
+        : generated.copyWith(
+            primary: isDark
+                ? Color.lerp(seedColor, Colors.white, .18)!
+                : seedColor,
+            secondary: musicRed,
+            tertiary: const Color(0xFF24C768),
+            surface: isDark ? const Color(0xFF0B0C10) : Colors.white,
+            surfaceContainerLowest: isDark
+                ? const Color(0xFF06070A)
+                : Colors.white,
+            surfaceContainer: isDark
+                ? const Color(0xFF151820)
+                : const Color(0xFFF4F7FB),
+            surfaceContainerHighest: isDark
+                ? const Color(0xFF202430)
+                : const Color(0xFFEFF5FF),
+            onSurface: isDark ? Colors.white : const Color(0xFF080B12),
+            onSurfaceVariant: isDark
+                ? const Color(0xFFB0B8C6)
+                : const Color(0xFF6F7785),
+            outline: isDark ? const Color(0xFF4D5668) : const Color(0xFFD2DAE7),
+            outlineVariant: isDark
+                ? const Color(0xFF303747)
+                : const Color(0xFFE7EDF7),
+          );
     return ThemeData(
       useMaterial3: true,
       colorScheme: scheme,
@@ -144,7 +177,9 @@ class AppTheme {
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: scheme.surfaceContainerLow,
+        fillColor: wallpaperColors
+            ? scheme.surfaceContainerLow
+            : (isDark ? const Color(0xFF171A22) : Colors.white),
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(14),
           borderSide: BorderSide.none,

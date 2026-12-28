@@ -17,6 +17,28 @@ double contrast(Color a, Color b) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  test(
+    'classic presets preserve accent and neutral surfaces even with a wallpaper',
+    () {
+      for (final preset in ThemeController.presetColors) {
+        final light = AppTheme.light(
+          seedColor: preset.color,
+          transparentBackground: true,
+        );
+        final dark = AppTheme.dark(
+          seedColor: preset.color,
+          transparentBackground: true,
+        );
+        expect(light.colorScheme.primary, preset.color);
+        expect(light.colorScheme.surface, Colors.white);
+        expect(
+          dark.colorScheme.primary,
+          Color.lerp(preset.color, Colors.white, .18),
+        );
+        expect(dark.colorScheme.surface, const Color(0xFF0B0C10));
+      }
+    },
+  );
   test('primary, surface and container text retains AA contrast', () {
     for (final seed in [
       Colors.yellow,
@@ -27,8 +49,16 @@ void main() {
     ]) {
       for (final transparent in [true, false]) {
         for (final theme in [
-          AppTheme.light(seedColor: seed, transparentBackground: transparent),
-          AppTheme.dark(seedColor: seed, transparentBackground: transparent),
+          AppTheme.light(
+            seedColor: seed,
+            wallpaperColors: true,
+            transparentBackground: transparent,
+          ),
+          AppTheme.dark(
+            seedColor: seed,
+            wallpaperColors: true,
+            transparentBackground: transparent,
+          ),
         ]) {
           final s = theme.colorScheme;
           for (final pair in [
@@ -94,8 +124,10 @@ void main() {
     );
     pending.complete([Colors.orange]);
     await first;
+    expect(tc.usingWallpaperColors, isTrue);
     expect(tc.seedColor, Colors.green);
     await tc.setBackgroundEnabled(false);
+    expect(tc.usingWallpaperColors, isFalse);
     expect(tc.seedColor, Colors.pink);
     await tc.setBackgroundEnabled(true);
     await tc.setSeedColor(Colors.green);

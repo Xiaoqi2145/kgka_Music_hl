@@ -130,10 +130,10 @@ class ThemeController extends ChangeNotifier {
   bool? _lastAppliedIsTablet;
   bool? _lastAppliedLandscapeEnabled;
 
+  bool get usingWallpaperColors =>
+      _followBackground && _backgroundEnabled && _suggestedColors.isNotEmpty;
   Color get seedColor =>
-      _followBackground && _backgroundEnabled && _suggestedColors.isNotEmpty
-      ? _suggestedColors.first
-      : _seedColor;
+      usingWallpaperColors ? _suggestedColors.first : _seedColor;
   List<Color> get suggestedColors => _suggestedColors;
   bool get followBackground => _followBackground;
   bool get analyzingBackground => _analyzingBackground;

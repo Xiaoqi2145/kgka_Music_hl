@@ -190,10 +190,12 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
           themeMode: ThemeMode.system,
           theme: AppTheme.light(
             seedColor: _theme.seedColor,
+            wallpaperColors: _theme.usingWallpaperColors,
             transparentBackground: _theme.backgroundEnabled,
           ),
           darkTheme: AppTheme.dark(
             seedColor: _theme.seedColor,
+            wallpaperColors: _theme.usingWallpaperColors,
             transparentBackground: _theme.backgroundEnabled,
           ),
           builder: (context, child) {
