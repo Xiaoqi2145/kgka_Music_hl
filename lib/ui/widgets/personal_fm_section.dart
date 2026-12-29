@@ -13,6 +13,7 @@ import '../adaptive_layout.dart';
 import 'artwork.dart';
 import 'cached_artwork_image.dart';
 import 'play_queue_sheet.dart';
+import 'song_action_sheets.dart';
 import 'toast.dart';
 
 /// 红心电台卡片底色。与首页 Banner 同一套规则：未开背景图返回原色，
@@ -191,6 +192,29 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     } finally {
       if (mounted) setState(() => _starting = false);
     }
+  }
+
+  void _showCandidateActions(Song song) {
+    showSongActionSheet(
+      context: context,
+      song: song,
+      actions: [
+        ...songQueueActions(
+          context: context,
+          player: widget.player,
+          song: song,
+        ),
+        SongSheetAction(
+          icon: Icons.playlist_add_rounded,
+          title: '添加到歌单',
+          onTap: () => showAddToPlaylistSheet(
+            context: context,
+            auth: widget.auth,
+            song: song,
+          ),
+        ),
+      ],
+    );
   }
 
   /// 候选区的「重新获取」/「重试」：只补候选，不跳播。
@@ -1281,6 +1305,167 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
 
   /// 与「今日推荐」一样，歌曲行直接放在页面背景上。
   ///
+  Widget _candidateActions(BuildContext context, Song song) {
+    final liked = widget.auth.isLiked(song);
+    final scheme = Theme.of(context).colorScheme;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          tooltip: liked ? '取消喜欢歌曲' : '喜欢歌曲',
+          onPressed: _liking ? null : () => _toggleLike(song),
+          color: liked ? scheme.error : scheme.outline,
+          icon: Icon(
+            liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+          ),
+        ),
+        IconButton(
+          tooltip: '更多',
+          onPressed: () => _showCandidateActions(song),
+          color: scheme.onSurfaceVariant,
+          icon: const Icon(Icons.more_horiz_rounded),
+        ),
+      ],
+    );
+  }
+
+  Widget _featuredCandidate(
+    BuildContext context,
+    PersonalFmUpcomingItem item,
+    bool hasCurrent,
+  ) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final song = item.song;
+    final cover = song.coverUrl;
+    final badge = _sourceBadge(item);
+    final base = Color.alphaBlend(
+      scheme.primary.withValues(alpha: .06),
+      _cardColor(context),
+    );
+    return Material(
+      color: base,
+      borderRadius: BorderRadius.circular(16),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        children: [
+          if (cover != null && cover.isNotEmpty)
+            Positioned.fill(
+              child: ShaderMask(
+                blendMode: BlendMode.dstIn,
+                shaderCallback: (bounds) => const LinearGradient(
+                  colors: [Colors.transparent, Color(0x55FFFFFF)],
+                  stops: [.38, 1],
+                ).createShader(bounds),
+                child: Image(
+                  image: ResizeImage.resizeIfNeeded(
+                    artworkDecodePixels(
+                      size: 320,
+                      devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+                    ),
+                    null,
+                    CachedArtworkImage(cover),
+                  ),
+                  fit: BoxFit.cover,
+                  excludeFromSemantics: true,
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
+              ),
+            ),
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: () => _select(item),
+              onLongPress: () => _showCandidateActions(song),
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    Artwork(url: cover, size: 76, borderRadius: 12),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                hasCurrent
+                                    ? Icons.skip_next_rounded
+                                    : Icons.auto_awesome_rounded,
+                                size: 16,
+                                color: scheme.primary,
+                              ),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  hasCurrent ? '下一首' : '推荐',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelMedium?.copyWith(
+                                    color: scheme.primary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            song.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Row(
+                            children: [
+                              if (badge != null) ...[
+                                Text(
+                                  badge,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: scheme.primary,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                              ],
+                              Expanded(
+                                child: Text(
+                                  song.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    CircleAvatar(
+                      radius: 19,
+                      backgroundColor: scheme.surface,
+                      foregroundColor: scheme.primary,
+                      child: widget.player.isPreparingSong(song)
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.play_arrow_rounded),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   /// 列表区分三种来源：手动插播、回听暂存、候选池。数量说明放在标题右侧，
   /// 让「还有几首」在不滚动的情况下可知。每一行都能直接点播。
   Widget _upNext(
@@ -1296,11 +1481,14 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     final loading = _isLoadingUpcoming;
     final exhausted = session?.isExhausted == true;
     final error = _recommendError;
+    final highlight =
+        !twoColumns &&
+        MediaQuery.orientationOf(context) == Orientation.portrait;
     final rows = [
-      for (final entry in entries)
+      for (final entry in entries.skip(highlight ? 1 : 0))
         _UpNextRow(
           item: entry,
-          enabled: true,
+          actions: highlight ? _candidateActions(context, entry.song) : null,
           preparing: player.isPreparingSong(entry.song),
           onTap: () => _select(entry),
         ),
@@ -1332,6 +1520,10 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
         ),
         const SizedBox(height: 6),
         if (entries.isNotEmpty) ...[
+          if (highlight) ...[
+            _featuredCandidate(context, entries.first, hasCurrent),
+            const SizedBox(height: 10),
+          ],
           if (twoColumns)
             for (var index = 0; index < rows.length; index += 2)
               Row(
@@ -1422,20 +1614,26 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
   }
 }
 
+String? _sourceBadge(PersonalFmUpcomingItem item) => switch (item) {
+  PersonalFmUpcomingItem(isManual: true) => '插播',
+  PersonalFmUpcomingItem(isFromHistory: true) => '回听',
+  _ => null,
+};
+
 /// 「接下来」列表的一行：封面、歌名、艺人共用一个点击区域。
 class _UpNextRow extends StatelessWidget {
   const _UpNextRow({
     required this.item,
     required this.onTap,
-    required this.enabled,
+    required this.actions,
     required this.preparing,
   });
 
   final PersonalFmUpcomingItem item;
   final VoidCallback onTap;
-  final bool enabled;
+  final Widget? actions;
 
-  /// 这一首正在解析加载：显示指示并禁用重复点击。
+  /// 加载时仍可选播其他候选。
   final bool preparing;
 
   @override
@@ -1443,16 +1641,14 @@ class _UpNextRow extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final song = item.song;
-    final badge = switch (item) {
-      PersonalFmUpcomingItem(isManual: true) => '插播',
-      PersonalFmUpcomingItem(isFromHistory: true) => '回听',
-      _ => null,
-    };
+    final badge = _sourceBadge(item);
     return InkWell(
       borderRadius: BorderRadius.circular(10),
-      onTap: enabled ? onTap : null,
+      onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 8),
+        padding: actions == null
+            ? const EdgeInsets.symmetric(vertical: 6, horizontal: 8)
+            : const EdgeInsets.fromLTRB(6, 6, 0, 6),
         child: Row(
           children: [
             Artwork(url: song.coverUrl, size: 44, borderRadius: 8),
@@ -1505,6 +1701,7 @@ class _UpNextRow extends StatelessWidget {
                 ),
               ),
             ],
+            ?actions,
           ],
         ),
       ),

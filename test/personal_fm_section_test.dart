@@ -49,6 +49,9 @@ class _RadioPlayer extends FakePlayer {
   String? error;
 
   @override
+  bool get isPersonalFmActive => tracked;
+
+  @override
   bool get isPreparing => preparing;
 
   @override
@@ -266,6 +269,34 @@ void main() {
     await tester.pump();
     expect(player.played, player.songs[2]);
     expect(player.playCalls, 1);
+  });
+
+  testWidgets('竖屏突出首项，点选横卡播放对应曲目', (tester) async {
+    final player = _RadioPlayer();
+    addTearDown(player.dispose);
+    await _pump(tester, player);
+    expect(find.text('下一首'), findsOneWidget);
+    expect(find.byTooltip('喜欢歌曲'), findsNWidgets(4));
+    expect(find.byTooltip('更多'), findsNWidgets(4));
+    final covers = find.byType(Artwork);
+    expect(tester.getSize(covers.at(1)).width, 76);
+    expect(tester.getSize(covers.at(2)).width, 44);
+    await tester.tap(find.text('电台曲目 1'));
+    await tester.pump();
+    expect(player.played, player.songs[1]);
+    expect(player.playCalls, 1);
+  });
+
+  testWidgets('候选行更多菜单指向该歌曲且不触发播放', (tester) async {
+    final player = _RadioPlayer();
+    addTearDown(player.dispose);
+    await _pump(tester, player);
+    await tester.tap(find.byTooltip('更多').first);
+    await tester.pumpAndSettle();
+    expect(find.text('电台曲目 2'), findsNWidgets(2));
+    expect(find.text('下一首播放'), findsOneWidget);
+    expect(find.text('添加到歌单'), findsOneWidget);
+    expect(player.playCalls, 0);
   });
 
   testWidgets('待播列表随切歌更新', (tester) async {
