@@ -39,6 +39,26 @@ void main() {
       }
     },
   );
+  test('blue wallpaper keeps glass neutral and tabs bright', () {
+    final classic = AppTheme.light(transparentBackground: true).colorScheme;
+    final dynamicBlue = AppTheme.light(
+      seedColor: const Color(0xff003366),
+      wallpaperColors: true,
+      transparentBackground: true,
+    ).colorScheme;
+    expect(dynamicBlue.surfaceContainer, classic.surfaceContainer);
+    expect(
+      dynamicBlue.surfaceContainerHighest,
+      classic.surfaceContainerHighest,
+    );
+    expect(dynamicBlue.outlineVariant, classic.outlineVariant);
+    expect(dynamicBlue.primary.b, greaterThan(.75));
+    expect(dynamicBlue.primary.computeLuminance(), greaterThan(.15));
+    expect(
+      contrast(dynamicBlue.primary, Colors.white),
+      greaterThanOrEqualTo(4.5),
+    );
+  });
   test('primary, surface and container text retains AA contrast', () {
     for (final seed in [
       Colors.yellow,
@@ -75,6 +95,48 @@ void main() {
       }
     }
   });
+  test(
+    'a vivid detail outranks muted sky but isolated noise and gray do not',
+    () async {
+      final r = ui.PictureRecorder();
+      final c = Canvas(r);
+      c.drawColor(const Color(0xff839bb0), BlendMode.src);
+      c.drawRect(
+        const Rect.fromLTWH(0, 0, 4, 128),
+        Paint()..color = const Color(0xffed4488),
+      );
+      c.drawRect(
+        const Rect.fromLTWH(64, 0, 64, 128),
+        Paint()..color = const Color(0xff999999),
+      );
+      c.drawRect(
+        const Rect.fromLTWH(100, 64, 1, 1),
+        Paint()..color = const Color(0xff00ff00),
+      );
+      final p = r.endRecording();
+      final image = await p.toImage(128, 128);
+      p.dispose();
+      final dir = await Directory.systemTemp.createTemp('accent');
+      addTearDown(() => dir.delete(recursive: true));
+      final f = File('${dir.path}/accent.png');
+      await f.writeAsBytes(
+        (await image.toByteData(
+          format: ui.ImageByteFormat.png,
+        ))!.buffer.asUint8List(),
+      );
+      image.dispose();
+      final colors = await backgroundPalette(
+        f.path,
+        const Rect.fromLTWH(0, 0, 1, 1),
+      );
+      expect(colors.first.r, greaterThan(.85));
+      expect(colors.first.g, lessThan(.4));
+      expect(
+        await backgroundPalette(f.path, const Rect.fromLTWH(.5, 0, .5, 1)),
+        isEmpty,
+      );
+    },
+  );
   test('cropped PNG gives different leading colors', () async {
     final r = ui.PictureRecorder();
     final c = Canvas(r);

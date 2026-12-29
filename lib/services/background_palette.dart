@@ -59,15 +59,35 @@ Future<List<ui.Color>> backgroundPalette(String path, ui.Rect crop) async {
 Future<List<int>> _rank(List<int> pixels) async {
   final clusters = await QuantizerCelebi().quantize(pixels, 32);
   final counts = clusters.colorToCount;
-  final dominant = counts.entries
-      .reduce((a, b) => a.value >= b.value ? a : b)
-      .key;
-  final ranked = Score.score(
+  // Prefer vivid midtones, but require a real patch rather than a stray pixel.
+  int? accent;
+  double best = double.negativeInfinity;
+  for (final entry in counts.entries) {
+    if (entry.value < 2 || entry.value * 200 < pixels.length) continue;
+    final rgb = [
+      for (final shift in [16, 8, 0]) (entry.key >> shift) & 255,
+    ]..sort();
+    final lightness = (rgb.last + rgb.first) / 2;
+    final spread = rgb.last - rgb.first;
+    if (spread < 24 || lightness < 35 || lightness > 220) continue;
+    final score = spread - .4 * (lightness - 128).abs();
+    if (score > best || (score == best && entry.value > counts[accent]!)) {
+      best = score;
+      accent = entry.key;
+    }
+  }
+  if (accent == null) return const [];
+  final ranked = [accent];
+  final hue = Hct.fromInt(accent).hue;
+  for (final color in Score.score(
     counts,
     desired: 5,
-    fallbackColorARGB: dominant,
-  ).toList();
-  if (Hct.fromInt(ranked.first).chroma < 5) return const [];
+    fallbackColorARGB: accent,
+  )) {
+    final delta = (Hct.fromInt(color).hue - hue).abs();
+    if (delta >= 15 && delta <= 345) ranked.add(color);
+    if (ranked.length == 5) break;
+  }
   // 单色图没有足够的独立色相，按主色生成明度有区分的同系色。
   final base = Hct.fromInt(ranked.first);
   for (final tone in [45.0, 70.0, 25.0, 90.0]) {
