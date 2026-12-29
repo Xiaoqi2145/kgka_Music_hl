@@ -236,6 +236,32 @@ class DownloadService {
   }
 
   /// 下载到临时缓存目录（播放缓存）。无进度上报（静默）。
+  Future<String> publishPlaybackStream(
+    File file,
+    Song song,
+    AudioQuality quality,
+  ) async {
+    final dir = await playCacheDir();
+    await _validateAudio(file, quality);
+    final target = '${dir.path}/${fileNameFor(song, quality)}';
+    return (await file.rename(target)).path;
+  }
+
+  Future<void> _validateAudio(File partFile, AudioQuality quality) async {
+    final bytes = await partFile
+        .openRead(0, 4)
+        .fold<List<int>>([], (a, b) => [...a, ...b]);
+    final valid = quality == AudioQuality.lossless
+        ? bytes.length >= 4 && String.fromCharCodes(bytes) == 'fLaC'
+        : bytes.length >= 2 &&
+              ((bytes[0] == 0x49 && bytes[1] == 0x44) ||
+                  (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0));
+    if (!valid) {
+      await partFile.delete();
+      throw StateError('下载文件不是有效音频');
+    }
+  }
+
   Future<String> cacheForPlayback({
     required Song song,
     required AudioQuality quality,
@@ -407,19 +433,7 @@ class DownloadService {
         await partFile.delete();
         throw StateError('下载不完整：$actualLength/$expected');
       }
-      final bytes = await partFile
-          .openRead(0, 4)
-          .fold<List<int>>([], (a, b) => [...a, ...b]);
-      final valid = task.quality == AudioQuality.lossless
-          ? bytes.length >= 4 && String.fromCharCodes(bytes) == 'fLaC'
-          : bytes.length >= 2 &&
-                ((bytes[0] == 0x49 && bytes[1] == 0x44) ||
-                    (bytes[0] == 0xff && (bytes[1] & 0xe0) == 0xe0));
-      if (!valid) {
-        await partFile.delete();
-        throw StateError('下载文件不是有效音频');
-      }
-
+      await _validateAudio(partFile, task.quality);
       // 下载完成前最后检查取消，防止已取消任务发布最终文件。
       checkCancelled();
       if (partFile.existsSync()) {

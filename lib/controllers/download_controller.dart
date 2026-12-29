@@ -10,6 +10,7 @@ import '../models/music_models.dart';
 import '../services/download_options.dart';
 import '../services/download_service.dart';
 import '../services/music_api.dart';
+import '../services/shared_playback_source.dart';
 
 /// 下载状态枚举。
 enum DownloadStatus { notDownloaded, downloading, downloaded, failed }
@@ -101,6 +102,7 @@ class DownloadController extends ChangeNotifier {
   final Map<Object, String> _copyingPlayCachePaths = {};
   final Map<String, Future<void>> _playCacheTasks = {};
   final Map<String, Object> _playCacheRequests = {};
+  final _captures = <String, SharedPlaybackSource>{};
   int _playCacheEpoch = 0;
   bool _clearingPlayCache = false;
   String? _activePlayCachePath;
@@ -584,6 +586,7 @@ class DownloadController extends ChangeNotifier {
     AudioQuality quality,
     String url, {
     LoudnessData? loudness,
+    SharedPlaybackSource? capture,
   }) {
     if (_clearingPlayCache) return Future<void>.value();
     final key = _service.cacheKeyFor(song, quality);
@@ -591,6 +594,7 @@ class DownloadController extends ChangeNotifier {
     if (pending != null) return pending;
     final request = Object();
     _playCacheRequests[key] = request;
+    if (capture != null) _captures[key] = capture;
     final future =
         _cacheForPlayback(
           song,
@@ -600,6 +604,7 @@ class DownloadController extends ChangeNotifier {
           request,
           _playCacheEpoch,
         ).whenComplete(() {
+          _captures.remove(key);
           _playCacheTasks.remove(key);
           if (identical(_playCacheRequests[key], request)) {
             _playCacheRequests.remove(key);
@@ -646,7 +651,25 @@ class DownloadController extends ChangeNotifier {
     }
 
     try {
-      final path = await _service.cacheForPlayback(
+      final capture = _captures[key];
+      String? path;
+      if (capture != null) {
+        final file = await capture.takeFile();
+        if (!identical(_playCacheRequests[key], request) ||
+            epoch != _playCacheEpoch) {
+          if (file != null) await _service.deleteFile(file.path);
+          return;
+        }
+        if (file != null) {
+          try {
+            path = await _service.publishPlaybackStream(file, song, quality);
+          } catch (_) {
+            await _service.deleteFile(file.path);
+            rethrow;
+          }
+        }
+      }
+      path ??= await _service.cacheForPlayback(
         song: song,
         quality: quality,
         url: url,
@@ -711,6 +734,7 @@ class DownloadController extends ChangeNotifier {
   Future<void> cancelPlaybackCache(Song song, AudioQuality quality) async {
     final key = _service.cacheKeyFor(song, quality);
     _playCacheRequests.remove(key);
+    _captures[key]?.abandon();
     await _service.cancelPlayCache(key);
   }
 
@@ -722,6 +746,7 @@ class DownloadController extends ChangeNotifier {
     try {
       final pending = Map.of(_playCacheTasks);
       for (final key in pending.keys) {
+        _captures[key]?.abandon();
         await _service.cancelPlayCache(key);
       }
       await Future.wait(pending.values);

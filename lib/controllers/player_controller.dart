@@ -21,6 +21,7 @@ import '../services/desktop_lyrics_service.dart';
 import '../services/music_api.dart';
 import '../services/music_audio_handler.dart';
 import '../services/network_status.dart';
+import '../services/shared_playback_source.dart';
 import '../services/listening_session.dart';
 import '../services/playback_failure.dart';
 import '../services/playback_history_service.dart';
@@ -1915,8 +1916,19 @@ class PlayerController extends ChangeNotifier {
       () {
         _cancelPendingPlaybackCache();
         if (!isPlaying || currentSong?.hash != song.hash) return;
+        final source = _activePlaylistSource;
         unawaited(
-          downloadController?.cacheForPlayback(song, quality, url, loudness: loudness),
+          downloadController?.cacheForPlayback(
+            song,
+            quality,
+            url,
+            loudness: loudness,
+            capture:
+                source is SharedPlaybackSource &&
+                    source.uri == Uri.tryParse(url)
+                ? source
+                : null,
+          ),
         );
       },
     );

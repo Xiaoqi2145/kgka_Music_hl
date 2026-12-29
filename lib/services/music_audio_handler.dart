@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -8,6 +9,7 @@ import 'package:just_audio/just_audio.dart';
 import '../models/music_models.dart';
 import 'audio_focus_gate.dart';
 import 'playlist_mutation_serializer.dart';
+import 'shared_playback_source.dart';
 
 class MusicAudioHandler extends BaseAudioHandler
     with QueueHandler, SeekHandler {
@@ -122,10 +124,30 @@ class MusicAudioHandler extends BaseAudioHandler
   /// 逻辑本身在 [PlaylistMutationSerializer] 中，便于单测覆盖。
   final _playlistMutations = PlaylistMutationSerializer();
 
+  final _streams = <SharedPlaybackSource>{};
+
   Future<T> _serializePlaylist<T>(Future<T> Function() action) =>
-      _playlistMutations.run(action);
+      _playlistMutations.run(() async {
+        try {
+          return await action();
+        } finally {
+          final retained = audioPlayer.sequenceState.sequence;
+          for (final stream in _streams.toList()) {
+            if (!retained.contains(stream)) {
+              _streams.remove(stream);
+              stream.release();
+            }
+          }
+        }
+      });
 
   AudioSource _audioSourceFor(Song song, String url) {
+    if (Platform.isAndroid &&
+        (url.startsWith('http://') || url.startsWith('https://'))) {
+      final source = SharedPlaybackSource(Uri.parse(url), tag: song);
+      _streams.add(source);
+      return source;
+    }
     if (url.startsWith('http://') ||
         url.startsWith('https://') ||
         url.startsWith('content://')) {
@@ -154,13 +176,18 @@ class MusicAudioHandler extends BaseAudioHandler
     // playlist. Media metadata is published by the controller's commit only.
     // 串行化：与 drop/promote 的长度守卫+移除构成原子区，避免把刚加载的
     // 唯一音源误删（见 _serializePlaylist）。
-    await _serializePlaylist(
-      () => audioPlayer.setAudioSources(
-        [_audioSourceFor(song, url)],
-        // initialPosition 由加载本身完成定位，省掉一次额外的播放器往返。
-        initialPosition: start > Duration.zero ? start : null,
-      ),
-    );
+    await _serializePlaylist(() async {
+      final source = _audioSourceFor(song, url);
+      final position = start > Duration.zero ? start : null;
+      try {
+        await audioPlayer.setAudioSources([source], initialPosition: position);
+      } catch (_) {
+        if (source is! SharedPlaybackSource) rethrow;
+        await audioPlayer.setAudioSources([
+          AudioSource.uri(source.uri, tag: song),
+        ], initialPosition: position);
+      }
+    });
   }
 
   /// Only the controller commit publishes the current media identity.
@@ -485,6 +512,10 @@ class MusicAudioHandler extends BaseAudioHandler
     await _playerEventSub.cancel();
     await _speedSub.cancel();
     await _discontinuitySub.cancel();
+    for (final source in _streams) {
+      source.release();
+    }
+    _streams.clear();
     await audioPlayer.dispose();
     await _releaseFocus();
   }
