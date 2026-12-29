@@ -213,6 +213,41 @@ void main() {
     );
   }
 
+  test('publishing a cache immediately survives index reload', () async {
+    final song = _song('instant');
+    final entry = await seed(song);
+    final restored = DownloadController(service, api);
+    await restored.initialize();
+    expect(restored.playCacheEntries.single.filePath, entry.filePath);
+    await restored.flush();
+    restored.dispose();
+  });
+
+  for (final failDownload in [true, false]) {
+    test(
+      'invalidating only the failing path (download=$failDownload)',
+      () async {
+        final song = _song('twoCopies');
+        final cache = await seed(song);
+        await controller.download(song, _quality);
+        final download = controller.entryFor(song)!.filePath!;
+        final failed = failDownload ? download : cache.filePath;
+        final remaining = failDownload ? cache.filePath : download;
+        expect(
+          await controller.invalidateLocalSource(song, _quality, path: failed),
+          isTrue,
+        );
+        expect(
+          await controller.invalidateLocalSource(song, _quality, path: failed),
+          isFalse,
+        );
+        expect(controller.localSourceFor(song, _quality)?.path, remaining);
+        expect(File(remaining).existsSync(), isTrue);
+        expect(File(failed).existsSync(), isFalse);
+      },
+    );
+  }
+
   test(
     'same-quality cache is copied, retained and persisted with loudness',
     () async {

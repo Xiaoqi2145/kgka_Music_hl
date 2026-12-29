@@ -81,6 +81,20 @@ class MainActivity : AudioServiceActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kgka_music_hl/network")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "status") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val manager = getSystemService(android.net.ConnectivityManager::class.java)
+                val caps = manager.getNetworkCapabilities(manager.activeNetwork)
+                result.success(when {
+                    caps == null -> "offline"
+                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> "online"
+                    else -> "unverified"
+                })
+            }
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "kgka_music_hl/screen")
             .setMethodCallHandler { call, result ->

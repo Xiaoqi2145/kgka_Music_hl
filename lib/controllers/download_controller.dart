@@ -321,8 +321,10 @@ class DownloadController extends ChangeNotifier {
     _playCachePersistTimer?.cancel();
     _playCachePersistTimer = null;
     final pending = _playCachePersistFuture;
-    if (pending != null) return pending;
-    final future = _persistPlayCache();
+    // A previous snapshot may predate this publication. Serialize each write.
+    final future = pending == null
+        ? _persistPlayCache()
+        : pending.catchError((Object _) {}).then((_) => _persistPlayCache());
     _playCachePersistFuture = future;
     try {
       await future;
@@ -377,6 +379,14 @@ class DownloadController extends ChangeNotifier {
       return (path: download.filePath!, loudness: download.loudness);
     }
     // 其次播放缓存
+    return cachedSourceFor(song, quality);
+  }
+
+  ({String path, LoudnessData? loudness})? cachedSourceFor(
+    Song song,
+    AudioQuality quality,
+  ) {
+    final key = _service.cacheKeyFor(song, quality);
     final cache = _playCache[key];
     if (cache != null) {
       final now = DateTime.now();
@@ -658,7 +668,7 @@ class DownloadController extends ChangeNotifier {
         loudness: loudness,
       );
       notifyListeners();
-      _schedulePlayCachePersist();
+      await flush();
       // LRU 清理
       await _prunePlayCache(excludePaths: {path});
     } catch (_) {
@@ -729,15 +739,25 @@ class DownloadController extends ChangeNotifier {
     }
   }
 
-  Future<bool> invalidateLocalSource(Song song, AudioQuality quality) async {
+  Future<bool> invalidateLocalSource(
+    Song song,
+    AudioQuality quality, {
+    required String path,
+  }) async {
     final key = _service.cacheKeyFor(song, quality);
-    final cache = _playCache.remove(key);
-    if (cache != null) await _service.deleteFile(cache.filePath);
+    final cache = _playCache[key];
+    if (cache != null && cache.filePath == path) {
+      _playCache.remove(key);
+      notifyListeners();
+      await flush();
+      await _service.deleteFile(path);
+      return true;
+    }
     final download = _downloads[song.hash];
-    if (download?.status == DownloadStatus.downloaded &&
-        download?.filePath != null &&
-        _service.cacheKeyFor(download!.song, download.quality) == key) {
-      await _service.deleteFile(download.filePath!);
+    if (download != null &&
+        download.status == DownloadStatus.downloaded &&
+        download.filePath == path &&
+        _service.cacheKeyFor(download.song, download.quality) == key) {
       _downloads[song.hash] = download.copyWith(
         status: DownloadStatus.failed,
         clearFilePath: true,
@@ -745,17 +765,12 @@ class DownloadController extends ChangeNotifier {
       );
       notifyListeners();
       await _persistDownloads();
-      return true;
-    }
-    if (cache != null) {
-      notifyListeners();
-      _schedulePlayCachePersist();
+      await _service.deleteFile(path);
       return true;
     }
     return false;
   }
 
-  /// 删除单首播放缓存。
   Future<void> deletePlayCache(Song song, AudioQuality quality) async {
     final key = _service.cacheKeyFor(song, quality);
     final entry = _playCache[key];

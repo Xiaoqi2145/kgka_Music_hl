@@ -14,6 +14,7 @@ import 'package:kgka_music_hl/models/music_models.dart';
 import 'package:kgka_music_hl/models/personal_fm_models.dart';
 import 'package:kgka_music_hl/services/download_service.dart';
 import 'package:kgka_music_hl/services/music_api.dart';
+import 'package:kgka_music_hl/services/network_status.dart';
 import 'package:kgka_music_hl/services/music_audio_handler.dart';
 import 'package:kgka_music_hl/services/personal_fm_session.dart';
 import 'package:kgka_music_hl/services/playback_phase.dart';
@@ -87,8 +88,9 @@ class _Player implements AudioPlayer {
   Stream<Duration> get positionStream => positions.stream;
   @override
   Stream<Duration?> get durationStream => durations.stream;
+  final states = StreamController<PlayerState>.broadcast(sync: true);
   @override
-  Stream<PlayerState> get playerStateStream => const Stream.empty();
+  Stream<PlayerState> get playerStateStream => states.stream;
   @override
   Stream<ProcessingState> get processingStateStream => const Stream.empty();
   @override
@@ -503,7 +505,11 @@ class _CachedDownloadController extends DownloadController {
   }
 
   @override
-  Future<bool> invalidateLocalSource(Song song, AudioQuality quality) async {
+  Future<bool> invalidateLocalSource(
+    Song song,
+    AudioQuality quality, {
+    required String path,
+  }) async {
     invalidated.add(song.hash);
     cachedHashes.remove(song.hash);
     return true;
@@ -530,8 +536,39 @@ class _LocalHitDownloadController extends DownloadController {
   @override
   void setActivePlaybackPath(String? path) {}
   @override
-  Future<bool> invalidateLocalSource(Song song, AudioQuality quality) async =>
-      false;
+  Future<bool> invalidateLocalSource(
+    Song song,
+    AudioQuality quality, {
+    required String path,
+  }) async => false;
+}
+
+class _Copies extends _SavedDownloadController {
+  _Copies(super.api);
+  bool broken = false;
+  @override
+  ({String path, LoudnessData? loudness})? cachedSourceFor(
+    Song song,
+    AudioQuality quality,
+  ) => quality == AudioQuality.high
+      ? (path: '/tmp/copied.mp3', loudness: const LoudnessData(lufs: -8))
+      : null;
+  @override
+  ({String path, LoudnessData? loudness})? localSourceFor(
+    Song song,
+    AudioQuality quality,
+  ) => broken
+      ? cachedSourceFor(song, quality)
+      : super.localSourceFor(song, quality);
+  @override
+  Future<bool> invalidateLocalSource(
+    Song song,
+    AudioQuality quality, {
+    required String path,
+  }) async {
+    expect(path, '/tmp/saved.mp3');
+    return broken = true;
+  }
 }
 
 class _SavedDownloadController extends DownloadController {
@@ -656,6 +693,7 @@ void main() {
     controller = realLyrics
         ? PlayerController(api, handler)
         : _Controller(api, handler);
+    controller.networkStatus = () async => NetworkStatus.online;
     addTearDown(() async {
       await controller.flushPersistence();
       controller.dispose();
@@ -711,6 +749,127 @@ void main() {
       },
     );
   }
+
+  test(
+    'a broken download retries the same-quality cache before network',
+    () async {
+      await setup();
+      final downloads = _Copies(api);
+      controller.downloadController = downloads;
+      addTearDown(downloads.dispose);
+      api.requests.clear();
+      handler.failLoad = true;
+      await controller.playDownloadedSong(b);
+      expect(downloads.broken, isTrue);
+      expect(controller.currentSong, b);
+      expect(controller.playbackQuality, AudioQuality.high);
+      expect(
+        (handler.audioPlayer.sequenceState.currentSource as UriAudioSource)
+            .uri
+            .path,
+        '/tmp/copied.mp3',
+      );
+      expect(api.requests, isEmpty);
+    },
+  );
+
+  test('cache page bypasses the same-quality download and network', () async {
+    await setup();
+    final downloads = _Copies(api);
+    controller.downloadController = downloads;
+    addTearDown(downloads.dispose);
+    api.requests.clear();
+    await controller.playCachedSong(
+      PlayCacheEntry(
+        cacheKey: 'B_320',
+        song: b,
+        quality: AudioQuality.high,
+        filePath: '/tmp/copied.mp3',
+        size: 123,
+        cachedAt: DateTime.now(),
+        lastAccessedAt: DateTime.now(),
+      ),
+    );
+    expect(controller.audioQuality, AudioQuality.standard);
+    expect(controller.playbackQuality, AudioQuality.high);
+    expect(
+      (handler.audioPlayer.sequenceState.currentSource as UriAudioSource)
+          .uri
+          .path,
+      '/tmp/copied.mp3',
+    );
+    expect(api.requests, isEmpty);
+  });
+
+  test(
+    'unverified network still works after exhausting local copies',
+    () async {
+      await setup();
+      final downloads = _CachedDownloadController(api, {});
+      controller.downloadController = downloads;
+      controller.networkStatus = () async => NetworkStatus.unverified;
+      addTearDown(downloads.dispose);
+      api.requests.clear();
+      await controller.playSong(b);
+      expect(controller.currentSong, b);
+      expect(api.requests, ['B']);
+    },
+  );
+
+  test(
+    'pause keeps elapsed listening time and buffering suspends the timer',
+    () async {
+      final delays = <Duration>[];
+      await runZoned(
+        () async {
+          await setup();
+          delays.clear();
+          await controller.playSong(b);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          handler.audioPlayer.states.add(
+            PlayerState(false, ProcessingState.ready),
+          );
+          handler.audioPlayer.states.add(
+            PlayerState(true, ProcessingState.buffering),
+          );
+          expect(delays, hasLength(1));
+          handler.audioPlayer.states.add(
+            PlayerState(true, ProcessingState.ready),
+          );
+          expect(delays, hasLength(2));
+          expect(delays.last, lessThan(delays.first));
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            if (duration.inSeconds >= 25 && duration.inSeconds <= 30) {
+              delays.add(duration);
+            }
+            return parent.createTimer(zone, duration, callback);
+          },
+        ),
+      );
+    },
+  );
+
+  test(
+    'known offline skips all network qualities, even with smart quality enabled',
+    () async {
+      await setup();
+      await controller.setAudioQuality(AudioQuality.lossless);
+      await controller.setSmartQualityEnabled(true);
+      final downloads = _CachedDownloadController(api, {'B'})
+        ..cachedQualities = {AudioQuality.standard};
+      controller.downloadController = downloads;
+      controller.networkStatus = () async => NetworkStatus.offline;
+      addTearDown(downloads.dispose);
+      api.requests.clear();
+      await controller.playSong(b);
+      expect(api.requests, isEmpty);
+      expect(controller.currentSong, b);
+      expect(controller.playbackQuality, AudioQuality.standard);
+      expect(controller.audioQuality, AudioQuality.lossless);
+    },
+  );
 
   test('standard cache works offline and lossless resumes online', () async {
     await setup();

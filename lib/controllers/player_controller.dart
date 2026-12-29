@@ -20,6 +20,7 @@ import '../services/cloud_playback_sync_service.dart';
 import '../services/desktop_lyrics_service.dart';
 import '../services/music_api.dart';
 import '../services/music_audio_handler.dart';
+import '../services/network_status.dart';
 import '../services/listening_session.dart';
 import '../services/playback_failure.dart';
 import '../services/playback_history_service.dart';
@@ -249,6 +250,7 @@ class PlayerController extends ChangeNotifier {
 
   /// 下载控制器（由 main.dart 在创建后注入，供 UI 访问下载功能）。
   DownloadController? downloadController;
+  Future<NetworkStatus> Function() networkStatus = readNetworkStatus;
 
   /// 缓存服务（由 main.dart 在创建后注入，用于歌词等缓存）。
   CacheService? cacheService;
@@ -339,7 +341,7 @@ class PlayerController extends ChangeNotifier {
             !isPreparing &&
             _ownsPlaybackWindow,
       );
-      if (isPlaying) {
+      if (isPlaying && value.processingState == ProcessingState.ready) {
         _resumePendingPlaybackCache();
       } else {
         _pausePendingPlaybackCache();
@@ -922,6 +924,17 @@ class PlayerController extends ChangeNotifier {
     await updateCloudSetting;
   }
 
+  Future<void> playCachedSong(PlayCacheEntry entry) async {
+    await _playSong(
+      entry.song,
+      queue: [entry.song],
+      quality: entry.quality,
+      selectedCache: entry,
+      ordinarySelection: true,
+    );
+    if (errorMessage != null) throw StateError(errorMessage!);
+  }
+
   Future<void> playSong(Song song, {List<Song>? queue}) =>
       _playSong(song, queue: queue, ordinarySelection: true);
 
@@ -978,7 +991,7 @@ class PlayerController extends ChangeNotifier {
     String reason = 'explicit_load',
     bool preserveProgress = false,
     AudioQuality? quality,
-    bool forceNetwork = false,
+    PlayCacheEntry? selectedCache,
     PersonalFmSelection? fm,
     bool fmNatural = false,
     bool ordinarySelection = false,
@@ -993,7 +1006,7 @@ class PlayerController extends ChangeNotifier {
     final requestedQueue = fmToLeave == null
         ? null
         : List<Song>.of(queue ?? [song]);
-    prepared ??= _consumePreparedNext(song);
+    if (selectedCache == null) prepared ??= _consumePreparedNext(song);
     _clearPreparedNext();
     final serial = ++_loadSerial;
     final generation = ++_playRequestGeneration;
@@ -1059,25 +1072,50 @@ class PlayerController extends ChangeNotifier {
           lower = _nextLowerQuality(lower);
         }
       }
-      // 首选音源失败后先试本地所有版本。智能切换只控制额外的网络请求。
+      final hasLocalIndex =
+          downloadController != null && song.source != SongSource.local;
+      if (hasLocalIndex) {
+        try {
+          await downloadController!.initialize();
+        } catch (_) {
+          // An unreadable index must not block direct playback.
+        }
+        if (!alive('local_index')) return;
+      }
+      final status = selectedCache == null && hasLocalIndex
+          ? await networkStatus()
+          : NetworkStatus.online;
+      final offline = status == NetworkStatus.offline;
+      if (!alive('connectivity')) return;
       final plans = <({AudioQuality quality, bool prepared, bool localOnly})>[
-        if (prepared != null)
-          (quality: targetQuality, prepared: true, localOnly: false),
-        (quality: targetQuality, prepared: false, localOnly: false),
-        if (downloadController != null && song.source != SongSource.local)
-          for (final item in AudioQuality.values.reversed)
-            if (item != targetQuality)
-              (quality: item, prepared: false, localOnly: true),
-        for (final item in qualities.skip(1))
-          (quality: item, prepared: false, localOnly: false),
+        if (hasLocalIndex || selectedCache != null)
+          (quality: targetQuality, prepared: false, localOnly: true),
+        if (selectedCache == null) ...[
+          if (prepared != null &&
+              (prepared.isLocal || status == NetworkStatus.online))
+            (quality: targetQuality, prepared: true, localOnly: false),
+          if (status == NetworkStatus.online)
+            (quality: targetQuality, prepared: false, localOnly: false),
+          if (hasLocalIndex)
+            for (final item in AudioQuality.values.reversed)
+              if (item != targetQuality)
+                (quality: item, prepared: false, localOnly: true),
+          // Captive portals and blocked validation probes can look alike.
+          // Try all local copies first, but still allow an accessible origin.
+          if (status == NetworkStatus.unverified)
+            (quality: targetQuality, prepared: false, localOnly: false),
+          if (!offline)
+            for (final item in qualities.skip(1))
+              (quality: item, prepared: false, localOnly: false),
+        ],
       ];
       Object? lastError;
       var onlyEmptySources = true;
-      // 本地音源损坏时置位，下一轮解析跳过本地、直接走网络。
-      var skipLocalSource = forceNetwork;
+      final failedPaths = <String>{};
       var replaced = false;
       _ResolvedSource? resolved;
-      for (final plan in plans) {
+      for (var i = 0; i < plans.length; i++) {
+        final plan = plans[i];
         if (!alive('resolve')) return;
         try {
           resolved = await _resolveSource(
@@ -1085,12 +1123,10 @@ class PlayerController extends ChangeNotifier {
             prepared: plan.prepared ? prepared : null,
             quality: plan.quality,
             localOnly: plan.localOnly,
-            forceNetwork:
-                !plan.localOnly &&
-                (skipLocalSource || plan.quality != targetQuality),
+            selectedCache: selectedCache,
             alive: alive,
           );
-          if (resolved == null) continue;
+          if (resolved == null || failedPaths.contains(resolved.url)) continue;
         } catch (error) {
           if (error is _LoadSuperseded) return;
           lastError = error;
@@ -1118,6 +1154,8 @@ class PlayerController extends ChangeNotifier {
         try {
           // 与解码器加载并行补取旧缓存缺失的响度，绝不等待网络。
           if (resolved.isLocal &&
+              status == NetworkStatus.online &&
+              selectedCache == null &&
               resolved.loudness?.canNormalize != true &&
               volumeNormalizationEnabled) {
             _retainMetadataWindow(
@@ -1158,12 +1196,22 @@ class PlayerController extends ChangeNotifier {
           // 纯本地文件没有网络回退：直接失败回滚，不再重试。
           if (song.source == SongSource.local) break;
           if (resolved.isLocal) {
-            // 已下载/播放缓存的文件损坏或已删除：作废本地音源后改走网络。
-            await downloadController?.invalidateLocalSource(
-              song,
-              resolved.quality,
-            );
-            skipLocalSource = true;
+            // Only discard the failed path. The other copy may still be valid.
+            if (!alive('invalidate_local')) return;
+            try {
+              await downloadController?.invalidateLocalSource(
+                song,
+                resolved.quality,
+                path: resolved.url,
+              );
+            } catch (error) {
+              // A denied MediaStore deletion must not block the other copy.
+              debugPrint('[KA Music][cache] cleanup failed: $error');
+            }
+            failedPaths.add(resolved.url);
+            if (plan.localOnly && selectedCache == null) {
+              plans.insert(i + 1, plan);
+            }
           }
           if (!alive('replace_retry')) return;
         }
@@ -1178,7 +1226,11 @@ class PlayerController extends ChangeNotifier {
               'elapsedMs=${stageWatch.elapsedMilliseconds} error=$lastError',
         );
         final failure = _classifyLoadFailure(lastError);
-        errorMessage = playbackFailureMessage(failure);
+        errorMessage = selectedCache != null
+            ? '所选缓存不可用'
+            : offline
+            ? '当前无网络，未找到可播放的本地文件'
+            : playbackFailureMessage(failure);
         _traceTransition(
           'load_fail_classified',
           detail: 'failure=${failure.name}',
@@ -1380,21 +1432,19 @@ class PlayerController extends ChangeNotifier {
     required AudioQuality quality,
     required bool Function(String) alive,
     required bool localOnly,
-    bool forceNetwork = false,
+    PlayCacheEntry? selectedCache,
   }) async {
     void checkStage() {
       if (!alive('resolve')) throw const _LoadSuperseded();
     }
 
-    if (!forceNetwork) {
-      final controller = downloadController;
-      try {
-        await controller?.initialize();
-      } catch (_) {
-        // A damaged cache index must not prevent network playback fallback.
+    if (localOnly) {
+      final local = selectedCache == null
+          ? downloadController?.localSourceFor(song, quality)
+          : downloadController?.cachedSourceFor(song, quality);
+      if (selectedCache != null && local?.path != selectedCache.filePath) {
+        throw StateError('缓存文件已失效');
       }
-      checkStage();
-      final local = controller?.localSourceFor(song, quality);
       if (local != null) {
         checkStage();
         _loudnessLookup.put(_loudnessKey(song, quality), local.loudness);
@@ -1822,58 +1872,33 @@ class PlayerController extends ChangeNotifier {
     String url, {
     LoudnessData? loudness,
   }) {
-    // 先取消旧计时器：本方法现在有两个调用点（`_playSong` 提交与
-    // `_onNativeBoundary` 过界提交）。短曲目（<30s）会在这首歌的计时器
-    // 尚未触发时就被过界提交覆盖，若只覆盖字段而不取消，旧计时器仍会触发
-    // 并把 `_playCacheDelayTimer` 置空——此后 `_cancelPendingPlaybackCache` /
-    // `_pausePendingPlaybackCache` 再也无法取消新计时器。
-    _playCacheDelayTimer?.cancel();
+    _cancelPendingPlaybackCache();
     _pendingPlayCacheSong = song;
     _pendingPlayCacheQuality = quality;
     _pendingPlayCacheUrl = url;
     _pendingPlayCacheLoudness = loudness;
-    _playCacheDelayTimer = Timer(const Duration(seconds: 30), () {
-      _playCacheDelayTimer = null;
-      if (!isPlaying || currentSong?.hash != song.hash) return;
-      final controller = downloadController;
-      if (controller == null) return;
-      unawaited(
-        controller
-            .cacheForPlayback(song, quality, url, loudness: loudness)
-            .whenComplete(() {
-              if (_pendingPlayCacheSong?.hash == song.hash) {
-                _pendingPlayCacheSong = null;
-                _pendingPlayCacheQuality = null;
-                _pendingPlayCacheUrl = null;
-                _pendingPlayCacheLoudness = null;
-              }
-            }),
-      );
-    });
+    if (isPlaying && audioPlayer.processingState == ProcessingState.ready) {
+      _resumePendingPlaybackCache();
+    }
   }
 
+  // Once admitted, the download belongs to DownloadController. A subsequent
+  // pause or skip only affects the still-pending listening threshold.
+  final _cacheListening = Stopwatch();
+
   void _cancelPendingPlaybackCache() {
-    _playCacheDelayTimer?.cancel();
-    _playCacheDelayTimer = null;
-    final song = _pendingPlayCacheSong;
-    final quality = _pendingPlayCacheQuality;
+    _pausePendingPlaybackCache();
+    _cacheListening.reset();
     _pendingPlayCacheSong = null;
     _pendingPlayCacheQuality = null;
     _pendingPlayCacheUrl = null;
     _pendingPlayCacheLoudness = null;
-    if (song != null && quality != null) {
-      unawaited(downloadController?.cancelPlaybackCache(song, quality));
-    }
   }
 
   void _pausePendingPlaybackCache() {
+    _cacheListening.stop();
     _playCacheDelayTimer?.cancel();
     _playCacheDelayTimer = null;
-    final song = _pendingPlayCacheSong;
-    final quality = _pendingPlayCacheQuality;
-    if (song != null && quality != null) {
-      unawaited(downloadController?.cancelPlaybackCache(song, quality));
-    }
   }
 
   void _resumePendingPlaybackCache() {
@@ -1884,7 +1909,17 @@ class PlayerController extends ChangeNotifier {
     final loudness = _pendingPlayCacheLoudness;
     if (song == null || quality == null || url == null) return;
     if (currentSong?.hash != song.hash) return;
-    _schedulePlaybackCache(song, quality, url, loudness: loudness);
+    _cacheListening.start();
+    _playCacheDelayTimer = Timer(
+      const Duration(seconds: 30) - _cacheListening.elapsed,
+      () {
+        _cancelPendingPlaybackCache();
+        if (!isPlaying || currentSong?.hash != song.hash) return;
+        unawaited(
+          downloadController?.cacheForPlayback(song, quality, url, loudness: loudness),
+        );
+      },
+    );
   }
 
   String _songKey(Song song) => song.hash.isNotEmpty ? song.hash : song.id;
@@ -2113,6 +2148,7 @@ class PlayerController extends ChangeNotifier {
           await downloadController?.invalidateLocalSource(
             armed.song,
             armed.quality,
+            path: armed.url,
           );
         } catch (_) {}
       }
@@ -2132,7 +2168,7 @@ class PlayerController extends ChangeNotifier {
       }
       return;
     }
-    // 时序 2：已提交的就是本地文件，作废后走网络重载。
+    // 时序 2：只作废已提交的失败路径，重新匹配可用副本。
     final song = currentSong;
     final localPath = _committedLocalPath;
     if (song == null || localPath == null) return;
@@ -2147,7 +2183,11 @@ class PlayerController extends ChangeNotifier {
       detail: 'stage=committed song=$key local=$localPath code=${error.code}',
     );
     try {
-      await downloadController?.invalidateLocalSource(song, playbackQuality);
+      await downloadController?.invalidateLocalSource(
+        song,
+        playbackQuality,
+        path: localPath,
+      );
     } catch (_) {}
     if (_disposed ||
         entry != currentEntryId ||
@@ -2160,7 +2200,7 @@ class PlayerController extends ChangeNotifier {
       queueIndex: currentIndex,
       reason: 'error_recover',
       preserveProgress: true,
-      forceNetwork: true,
+      quality: playbackQuality,
     );
   }
 
@@ -2239,7 +2279,7 @@ class PlayerController extends ChangeNotifier {
         }
       }
       if (!gaplessPlaybackEnabled) return;
-      final quality = audioQuality;
+      var quality = audioQuality;
       // 本地文件与播放缓存同样必须产出候选：`_armNextSourceIfNeeded` 的首个
       // 门槛就是 `_preparedNext != null`，早期在这里静默 `return` 会让「下一曲
       // 已缓存」这一**最常见**的情况永不武装——而每首歌播满 30 秒就会被
@@ -2247,15 +2287,33 @@ class PlayerController extends ChangeNotifier {
       // 实机症状：零 `prefetch_ready` / 零 `armed_next`，过界全走显式重载。
       String url;
       LoudnessData? loudness;
-      final local = next.source == SongSource.local
+      final status =
+          next.source != SongSource.local && downloadController != null
+          ? await networkStatus()
+          : NetworkStatus.online;
+      var local = next.source == SongSource.local
           ? null
           : downloadController?.localSourceFor(next, quality);
+      if (status != NetworkStatus.online && local == null) {
+        for (final other in AudioQuality.values.reversed) {
+          local = downloadController?.localSourceFor(next, other);
+          if (local != null) {
+            quality = other;
+            break;
+          }
+        }
+        if (local == null && status == NetworkStatus.offline) {
+          throw const _PrefetchUnavailable();
+        }
+      }
       if (next.source == SongSource.local) {
         // 本地音乐：路径即地址，不经过网络，也没有可预取的响度。
         url = next.id;
       } else if (local != null) {
         // Cached audio still needs metadata prefetch for older cache indexes.
-        _restoreLocalLoudness(next, quality, local.loudness);
+        if (status == NetworkStatus.online) {
+          _restoreLocalLoudness(next, quality, local.loudness);
+        }
         url = local.path;
         loudness = local.loudness;
       } else if (next.isCloudDrive) {
@@ -2539,6 +2597,7 @@ class PlayerController extends ChangeNotifier {
       // 实机证据：显式加载的那首在 play_cache_index 里，随后两首
       // `native_auto_advance` 提交的曲目都不在。
       if (armed.isLocal) {
+        _cancelPendingPlaybackCache();
         _restoreLocalLoudness(armed.song, armed.quality, armed.loudness);
       } else {
         _schedulePlaybackCache(
