@@ -114,11 +114,14 @@ void main() {
   setUp(() => downloads = _FakeDownloads());
   tearDown(() => downloads.dispose());
 
-  Future<void> open(WidgetTester tester) async {
+  Future<void> open(
+    WidgetTester tester, {
+    Future<void> Function(PlayCacheEntry)? play,
+  }) async {
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.teal),
-        home: CachedSongsPage(downloads: downloads),
+        home: CachedSongsPage(downloads: downloads, onPlayCache: play),
       ),
     );
     await tester.pumpAndSettle();
@@ -133,6 +136,19 @@ void main() {
     await tester.tap(menu.first);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('点按歌曲传递选中的缓存文件和音质', (tester) async {
+    PlayCacheEntry? played;
+    await open(
+      tester,
+      play: (entry) async {
+        played = entry;
+      },
+    );
+    await tester.tap(find.text('测试歌手 · 无损音质 · 1.0 MB'));
+    await tester.pumpAndSettle();
+    expect(played, same(downloads.entries.single));
+  });
 
   testWidgets('列出缓存歌曲并汇总数量与体积', (tester) async {
     await open(tester);

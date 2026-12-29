@@ -115,6 +115,7 @@ class _DownloadedSongsPageState extends State<DownloadedSongsPage> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (cacheContext) => CacheManagementPage(
+          onPlayCache: widget.player.playCachedSong,
           cache: widget.cache ?? widget.player.cacheService,
           downloads: widget.downloads,
           onOpenDownloads: () => Navigator.of(cacheContext).pop(),

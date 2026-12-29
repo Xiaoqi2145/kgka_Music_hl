@@ -10,8 +10,9 @@ import '../widgets/artwork.dart';
 /// 而这里是**内容类**页面（一长串歌名，逐条保存或删除）。两者混在一页时，
 /// 分类卡片和成百上千行歌曲共享同一条滚动轴，越往下滑越不知道自己在哪一层。
 class CachedSongsPage extends StatefulWidget {
-  const CachedSongsPage({super.key, required this.downloads});
+  const CachedSongsPage({super.key, required this.downloads, this.onPlayCache});
 
+  final Future<void> Function(PlayCacheEntry)? onPlayCache;
   final DownloadController downloads;
 
   @override
@@ -203,97 +204,110 @@ class _CachedSongsPageState extends State<CachedSongsPage> {
                 color: colors.outlineVariant.withValues(alpha: .7),
               ),
             ),
-          Padding(
-            key: ValueKey(entry.cacheKey),
-            padding: const EdgeInsets.fromLTRB(16, 10, 4, 10),
-            child: Row(
-              children: [
-                Artwork(url: entry.song.coverUrl, size: 44, borderRadius: 10),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+          Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: ValueKey(entry.cacheKey),
+              onTap: busy || widget.onPlayCache == null
+                  ? null
+                  : () =>
+                        _run(entry.cacheKey, () => widget.onPlayCache!(entry)),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 4, 10),
+                child: Row(
+                  children: [
+                    Artwork(
+                      url: entry.song.coverUrl,
+                      size: 44,
+                      borderRadius: 10,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Flexible(
-                            child: Text(
-                              entry.song.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: textTheme.titleSmall,
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  entry.song.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: textTheme.titleSmall,
+                                ),
+                              ),
+                              if (isProtected) ...[
+                                const SizedBox(width: 6),
+                                Icon(
+                                  Icons.graphic_eq_rounded,
+                                  size: 14,
+                                  color: colors.primary,
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${entry.song.artist} · ${entry.quality.label} · ${_size(entry.size)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.bodySmall?.copyWith(
+                              color: colors.onSurfaceVariant,
                             ),
                           ),
-                          if (isProtected) ...[
-                            const SizedBox(width: 6),
-                            Icon(
-                              Icons.graphic_eq_rounded,
-                              size: 14,
-                              color: colors.primary,
-                            ),
-                          ],
                         ],
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        '${entry.song.artist} · ${entry.quality.label} · ${_size(entry.size)}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: textTheme.bodySmall?.copyWith(
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                PopupMenuButton<_EntryAction>(
-                  key: const ValueKey('cache-entry-menu'),
-                  enabled: !busy,
-                  tooltip: '更多操作',
-                  onSelected: (action) {
-                    switch (action) {
-                      case _EntryAction.saveDownload:
-                        _saveDownload(entry);
-                      case _EntryAction.delete:
-                        _delete(entry);
-                    }
-                  },
-                  itemBuilder: (context) => [
-                    PopupMenuItem(
-                      key: const ValueKey('save-download-entry'),
-                      value: _EntryAction.saveDownload,
-                      enabled: !saved && !downloading,
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(
-                          saved
-                              ? Icons.download_done_rounded
-                              : Icons.download_rounded,
-                        ),
-                        title: Text(saveLabel),
-                      ),
                     ),
-                    PopupMenuItem(
-                      key: const ValueKey('delete-cache-entry'),
-                      value: _EntryAction.delete,
-                      enabled: !isProtected,
-                      child: ListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        leading: Icon(
-                          Icons.delete_outline_rounded,
-                          color: isProtected ? null : colors.error,
+                    PopupMenuButton<_EntryAction>(
+                      key: const ValueKey('cache-entry-menu'),
+                      enabled: !busy,
+                      tooltip: '更多操作',
+                      onSelected: (action) {
+                        switch (action) {
+                          case _EntryAction.saveDownload:
+                            _saveDownload(entry);
+                          case _EntryAction.delete:
+                            _delete(entry);
+                        }
+                      },
+                      itemBuilder: (context) => [
+                        PopupMenuItem(
+                          key: const ValueKey('save-download-entry'),
+                          value: _EntryAction.saveDownload,
+                          enabled: !saved && !downloading,
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              saved
+                                  ? Icons.download_done_rounded
+                                  : Icons.download_rounded,
+                            ),
+                            title: Text(saveLabel),
+                          ),
                         ),
-                        title: const Text('删除'),
-                        subtitle: isProtected
-                            ? const Text('正在播放，无法清理')
-                            : null,
-                      ),
+                        PopupMenuItem(
+                          key: const ValueKey('delete-cache-entry'),
+                          value: _EntryAction.delete,
+                          enabled: !isProtected,
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(
+                              Icons.delete_outline_rounded,
+                              color: isProtected ? null : colors.error,
+                            ),
+                            title: const Text('删除'),
+                            subtitle: isProtected
+                                ? const Text('正在播放，无法清理')
+                                : null,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-              ],
+              ),
             ),
           ),
         ],

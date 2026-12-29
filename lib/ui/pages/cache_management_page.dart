@@ -18,10 +18,12 @@ class CacheManagementPage extends StatefulWidget {
     super.key,
     this.cache,
     this.downloads,
+    this.onPlayCache,
     this.onOpenDownloads,
   });
 
   final CacheService? cache;
+  final Future<void> Function(PlayCacheEntry)? onPlayCache;
   final DownloadController? downloads;
   final VoidCallback? onOpenDownloads;
 
@@ -160,7 +162,12 @@ class _CacheManagementPageState extends State<CacheManagementPage> {
     final downloads = widget.downloads;
     if (downloads == null) return;
     Navigator.of(context).push<void>(
-      MaterialPageRoute(builder: (_) => CachedSongsPage(downloads: downloads)),
+      MaterialPageRoute(
+        builder: (_) => CachedSongsPage(
+          downloads: downloads,
+          onPlayCache: widget.onPlayCache,
+        ),
+      ),
     );
   }
 

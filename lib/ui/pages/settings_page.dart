@@ -577,6 +577,7 @@ class SettingsPage extends StatelessWidget {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (cacheContext) => CacheManagementPage(
+          onPlayCache: player.playCachedSong,
           cache: cache,
           downloads: downloads,
           onOpenDownloads: downloads == null
