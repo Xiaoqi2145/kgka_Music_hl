@@ -85,12 +85,16 @@ void main() {
       expect(gradeCalls, 1);
       now = now.add(const Duration(minutes: 3));
       await service.load();
-      expect(gradeCalls, greaterThanOrEqualTo(1));
+      expect(gradeCalls, 2);
+      await service.load(force: true);
+      expect(gradeCalls, 3);
+      expect(rankCalls, 3);
     },
   );
 
   test('account change discards stale responses', () async {
     final gate = Completer<void>();
+    final started = Completer<void>();
     var count = 0;
     final service = CloudListeningService(
       api,
@@ -99,13 +103,17 @@ void main() {
       now: () => now,
       gradeLoader: () async {
         count++;
-        if (count == 1) await gate.future;
+        if (count == 1) {
+          started.complete();
+          await gate.future;
+        }
         return {'level': 5, 'd_sec': 50};
       },
       rankLoader: () async => <dynamic>[],
     );
 
     final oldLoad = service.load();
+    await started.future;
     auth.session = const LoginSession(userId: 'u2', token: 't2');
     gate.complete();
     final old = await oldLoad;

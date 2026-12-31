@@ -104,11 +104,13 @@ class CloudListeningService {
     _rankLoader,
   );
   CloudListeningSummary? _memory;
+  DateTime? _retryAfter;
   String? _owner;
   Future<CloudListeningSummary>? _inFlight;
 
   void reset() {
     _memory = null;
+    _retryAfter = null;
     _owner = null;
     _inFlight = null;
   }
@@ -126,7 +128,8 @@ class CloudListeningService {
     }
     final pending = _inFlight;
     if (pending != null) return pending;
-    final future = _loadOwner(owner);
+    _owner = owner;
+    final future = _loadOwner(owner, force: force);
     _inFlight = future;
     try {
       return await future;
@@ -135,17 +138,31 @@ class CloudListeningService {
     }
   }
 
-  Future<CloudListeningSummary> _loadOwner(String owner) async {
+  Future<CloudListeningSummary> _loadOwner(
+    String owner, {
+    required bool force,
+  }) async {
     final cached = await _cache.read<CloudListeningSummary>(
       cacheKey(owner),
       decode: CloudListeningSummary.fromJson,
       ttl: refreshInterval,
     );
-    if (cached != null && !cached.isStale) {
+    if (_source.owner != owner) return const CloudListeningSummary();
+    final refreshedAt = cached?.data.refreshedAt;
+    if (!force &&
+        cached != null &&
+        !cached.isStale &&
+        refreshedAt != null &&
+        _now().difference(refreshedAt) < refreshInterval) {
       _memory = cached.data;
       _owner = owner;
       return cached.data;
     }
+    if ((!force && _retryAfter?.isAfter(_now()) == true) ||
+        await _cache.offline) {
+      return cached?.data ?? _memory ?? const CloudListeningSummary();
+    }
+    if (_source.owner != owner) return const CloudListeningSummary();
     final gradeFuture = _source.grade();
     final rankFuture = _source.rank();
     final gradeResult = await gradeFuture;
@@ -153,11 +170,18 @@ class CloudListeningService {
     final grade = gradeResult.value;
     final rank = rankResult.value;
     if (_source.owner != owner) {
-      return cached?.data ?? const CloudListeningSummary();
+      return const CloudListeningSummary();
     }
-    if (!gradeResult.available && !rankResult.available && cached != null) {
-      return cached.data;
+    if (!gradeResult.available && !rankResult.available) {
+      _retryAfter = _now().add(AppConfig.cacheRetryDelay);
+      return cached?.data ??
+          _memory ??
+          const CloudListeningSummary(
+            gradeError: '等级接口不可用',
+            rankError: '排行接口不可用',
+          );
     }
+    _retryAfter = null;
     final summary = CloudListeningSummary(
       level: grade?.level,
       levelName: grade?.levelName,
