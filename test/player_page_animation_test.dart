@@ -21,6 +21,12 @@ class _Player extends ChangeNotifier implements PlayerController {
   @override
   bool isPlaying = true;
   @override
+  AudioQuality get audioQuality => AudioQuality.standard;
+  @override
+  AudioQuality get playbackQuality => audioQuality;
+  @override
+  String get audioEffectsLabel => '关闭';
+  @override
   bool get isPreparing => false;
   @override
   bool get isScrubbing => false;

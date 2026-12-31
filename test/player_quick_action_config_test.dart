@@ -40,7 +40,7 @@ void main() {
     expect(find.text('编辑播放页'), findsOneWidget);
   });
 
-  testWidgets('竖屏自定义配置不渲染宿主，更多面板保持完整', (tester) async {
+  testWidgets('竖屏固定操作行不随横屏配置改变，更多面板保持完整', (tester) async {
     await prepareQuickActionTests(
       quickActionPrefs([
         PlayerActionId.audioQuality,
@@ -50,12 +50,11 @@ void main() {
     );
     await pumpQuickActionPlayer(tester, size: kPhonePortrait);
 
-    for (final bar in tester.widgetList<PlayerQuickActionBar>(
-      find.byType(PlayerQuickActionBar),
-    )) {
-      expect(bar.actions, isEmpty);
-    }
-    expect(find.byTooltip('音质 · 标准'), findsNothing);
+    expect(find.byTooltip('音质 · 标准'), findsOneWidget);
+    expect(find.byTooltip('音效 · 关闭'), findsOneWidget);
+    expect(find.byTooltip('评论'), findsOneWidget);
+    expect(find.byTooltip('添加到歌单'), findsOneWidget);
+    expect(find.byTooltip('更换歌词'), findsNothing);
 
     await openMoreSheet(tester);
     expect(find.text('音质'), findsOneWidget);

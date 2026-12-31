@@ -422,6 +422,8 @@ class _PlayerBodyState extends State<_PlayerBody> {
                                                   key: const PageStorageKey(
                                                     'poster-player-page',
                                                   ),
+                                                  onLyrics: () => _showPage(1),
+                                                  actions: allActions,
                                                   player: widget.player,
                                                   song: widget.song,
                                                   resolution: resolution,
@@ -513,6 +515,16 @@ class _PlayerBodyState extends State<_PlayerBody> {
       _setPageState(page: page, scrolling: false);
     }
     return false;
+  }
+
+  void _showPage(int index) {
+    if (!_editing && _pageController.hasClients) {
+      _pageController.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+      );
+    }
   }
 
   void _setPageState({int? page, bool? scrolling}) {
@@ -909,6 +921,18 @@ class _LandscapeHeader extends StatelessWidget {
                   ],
                 ),
               ),
+              if (_canComment(song)) ...[
+                _LandscapeHeaderButton(
+                  tooltip: '评论',
+                  size: compact ? 38 : 44,
+                  iconSize: compact ? 20 : 22,
+                  onPressed: editing
+                      ? null
+                      : () => _openComments(context, player, song),
+                  icon: Icons.chat_bubble_outline_rounded,
+                ),
+                SizedBox(width: compact ? 6 : 8),
+              ],
               _LandscapeHeaderButton(
                 tooltip: liked ? '取消喜欢' : '喜欢',
                 size: compact ? 38 : 44,
@@ -1288,7 +1312,11 @@ class _TopBar extends StatelessWidget {
 }
 
 class _PosterPlayerPage extends StatefulWidget {
+  final VoidCallback onLyrics;
+  final List<PlayerAction> actions;
   const _PosterPlayerPage({
+    required this.onLyrics,
+    required this.actions,
     super.key,
     required this.player,
     required this.song,
@@ -1318,28 +1346,51 @@ class _PosterPlayerPageState extends State<_PosterPlayerPage>
     return LayoutBuilder(
       builder: (context, constraints) {
         final compact = constraints.maxHeight < 620;
-        final artworkMaxWidth = compact ? 250.0 : 330.0;
+        final artworkMaxWidth = math.min(
+          compact ? 250.0 : 330.0,
+          math.max(0.0, constraints.maxHeight - (compact ? 340 : 360)),
+        );
 
         return Padding(
           padding: const EdgeInsets.fromLTRB(28, 12, 28, 18),
           child: Column(
             children: [
               const Spacer(),
-              ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: artworkMaxWidth),
-                child: AspectRatio(
-                  aspectRatio: 1,
-                  child: Artwork(
-                    url: widget.song.coverUrl,
-                    size: double.infinity,
-                    borderRadius: 8,
+              Semantics(
+                button: true,
+                label: '查看歌词',
+                child: GestureDetector(
+                  onTap: widget.onLyrics,
+                  behavior: HitTestBehavior.opaque,
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: artworkMaxWidth),
+                    child: AspectRatio(
+                      aspectRatio: 1,
+                      child: Artwork(
+                        url: widget.song.coverUrl,
+                        size: double.infinity,
+                        borderRadius: 8,
+                      ),
+                    ),
                   ),
                 ),
               ),
-              SizedBox(height: compact ? 14 : 26),
-              _PosterLyricPreview(player: widget.player),
-              if (!compact) const SizedBox(height: 4),
-              _CommentEntry(player: widget.player, song: widget.song),
+              SizedBox(height: compact ? 10 : 20),
+              Semantics(
+                button: true,
+                label: '展开歌词',
+                child: GestureDetector(
+                  onTap: widget.onLyrics,
+                  behavior: HitTestBehavior.opaque,
+                  child: _PosterLyricPreview(player: widget.player),
+                ),
+              ),
+              _SongActionsRow(
+                player: widget.player,
+                song: widget.song,
+                actions: widget.actions,
+                editing: widget.editing,
+              ),
               const Spacer(),
               _Progress(player: widget.player, bright: true),
               const SizedBox(height: 10),
@@ -1746,12 +1797,102 @@ class _LyricPlayerPageState extends State<_LyricPlayerPage>
     widget.player.setLyricDisplayMode(nextMode);
   }
 
-  Future<void> _showLyricCandidates() async {
-    await showLyricCandidatePicker(
+  Future<void> _showLyricSettings() async {
+    final pick = await showModalBottomSheet<bool>(
       context: context,
-      player: widget.player,
-      song: widget.song,
+      backgroundColor: const Color(0xff202124),
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (sheetContext) => StatefulBuilder(
+        builder: (context, refresh) {
+          return SafeArea(
+            top: false,
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(22, 0, 22, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    '歌词设置',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Row(
+                    children: [
+                      const Text(
+                        '歌词字号',
+                        style: TextStyle(color: Colors.white, fontSize: 16),
+                      ),
+                      const Spacer(),
+                      Text(
+                        '${(_lyricScale * 100).round()}%',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      const Icon(
+                        Icons.text_decrease_rounded,
+                        color: Colors.white70,
+                        size: 18,
+                      ),
+                      Expanded(
+                        child: Slider(
+                          activeColor: Colors.white,
+                          inactiveColor: Colors.white24,
+                          min: 0.7,
+                          max: 1.6,
+                          divisions: 9,
+                          value: _lyricScale,
+                          onChanged: (value) {
+                            if (!mounted) return;
+                            _setLyricScale(value);
+                            refresh(() {});
+                          },
+                        ),
+                      ),
+                      const Icon(
+                        Icons.text_increase_rounded,
+                        color: Colors.white70,
+                      ),
+                    ],
+                  ),
+                  const Divider(color: Colors.white12),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(
+                      Icons.manage_search_rounded,
+                      color: Colors.white,
+                    ),
+                    title: const Text(
+                      '更换歌词',
+                      style: TextStyle(color: Colors.white),
+                    ),
+                    trailing: const Icon(
+                      Icons.chevron_right_rounded,
+                      color: Colors.white54,
+                    ),
+                    onTap: () => Navigator.pop(sheetContext, true),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
     );
+    if (pick == true && mounted) {
+      await showLyricCandidatePicker(
+        context: context,
+        player: widget.player,
+        song: widget.song,
+      );
+    }
   }
 
   @override
@@ -1766,67 +1907,47 @@ class _LyricPlayerPageState extends State<_LyricPlayerPage>
     );
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 18),
-      child: Stack(
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
+      child: Column(
         children: [
-          _LyricViewport(
-            player: widget.player,
-            songHash: widget.song.hash,
-            lyrics: widget.player.lyrics,
-            activeIndex: widget.player.activeLyricIndex,
-            seekRevision: widget.player.seekRevision,
-            displayMode: displayMode,
-            focusRequest: widget.focusRequest,
-            isPageActive: widget.isPageActive,
-            isPageVisible: widget.isPageVisible,
-            isPageTransitioning: widget.isPageTransitioning,
-            lyricScale: _lyricScale,
+          Expanded(
+            child: _LyricViewport(
+              player: widget.player,
+              songHash: widget.song.hash,
+              lyrics: widget.player.lyrics,
+              activeIndex: widget.player.activeLyricIndex,
+              seekRevision: widget.player.seekRevision,
+              displayMode: displayMode,
+              focusRequest: widget.focusRequest,
+              isPageActive: widget.isPageActive,
+              isPageVisible: widget.isPageVisible,
+              isPageTransitioning: widget.isPageTransitioning,
+              lyricScale: _lyricScale,
+            ),
           ),
-          // 字体大小调节按钮（左侧底部）
-          Positioned(
-            left: 0,
-            bottom: 16,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _GlassIconButton(
-                  tooltip: '缩小歌词',
-                  onPressed: () => _setLyricScale(_lyricScale - 0.1),
-                  icon: Icons.text_decrease_rounded,
-                ),
+          Row(
+            children: [
+              const Spacer(),
+              _GlassIconButton(
+                tooltip: '歌词设置',
+                onPressed: _showLyricSettings,
+                icon: Icons.text_fields_rounded,
+              ),
+              if (canToggleLyricDisplayMode) ...[
                 const SizedBox(width: 8),
                 _GlassIconButton(
-                  tooltip: '放大歌词',
-                  onPressed: () => _setLyricScale(_lyricScale + 0.1),
-                  icon: Icons.text_increase_rounded,
+                  tooltip: '切换歌词模式（当前：${_lyricDisplayModeLabel(displayMode)}）',
+                  onPressed: _toggleLyricDisplayMode,
+                  icon: switch (displayMode) {
+                    _LyricDisplayMode.lyricsWithTranslation =>
+                      Icons.translate_rounded,
+                    _LyricDisplayMode.lyricsWithRomanization =>
+                      Icons.record_voice_over_rounded,
+                    _LyricDisplayMode.lyricsOnly => Icons.lyrics_rounded,
+                  },
                 ),
               ],
-            ),
-          ),
-          if (canToggleLyricDisplayMode)
-            Positioned(
-              right: 0,
-              bottom: 16,
-              child: _GlassIconButton(
-                tooltip: '切换歌词模式（当前：${_lyricDisplayModeLabel(displayMode)}）',
-                onPressed: _toggleLyricDisplayMode,
-                icon: switch (displayMode) {
-                  _LyricDisplayMode.lyricsWithTranslation =>
-                    Icons.translate_rounded,
-                  _LyricDisplayMode.lyricsWithRomanization =>
-                    Icons.record_voice_over_rounded,
-                  _LyricDisplayMode.lyricsOnly => Icons.lyrics_rounded,
-                },
-              ),
-            ),
-          Positioned(
-            right: 52,
-            bottom: 16,
-            child: _GlassIconButton(
-              tooltip: '更换歌词',
-              onPressed: _showLyricCandidates,
-              icon: Icons.manage_search_rounded,
-            ),
+            ],
           ),
         ],
       ),
@@ -3616,44 +3737,64 @@ class _GlassIconButton extends StatelessWidget {
   }
 }
 
-class _CommentEntry extends StatelessWidget {
-  const _CommentEntry({required this.player, required this.song});
+bool _canComment(Song song) =>
+    song.source == SongSource.kugou &&
+    (song.albumAudioId ?? song.id).isNotEmpty;
 
+void _openComments(BuildContext context, PlayerController player, Song song) {
+  Navigator.of(context).push(
+    MaterialPageRoute<void>(
+      builder: (_) =>
+          CommentPage(api: player.api, mixsongid: song.albumAudioId ?? song.id),
+    ),
+  );
+}
+
+class _SongActionsRow extends StatelessWidget {
+  const _SongActionsRow({
+    required this.player,
+    required this.song,
+    required this.actions,
+    required this.editing,
+  });
   final PlayerController player;
   final Song song;
+  final List<PlayerAction> actions;
+  final bool editing;
 
   @override
   Widget build(BuildContext context) {
-    // 其他平台歌曲不支持评论
-    if (song.source != SongSource.kugou) {
-      return const SizedBox.shrink();
-    }
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: () {
-            final mixsongid = song.albumAudioId ?? song.id;
-            if (mixsongid.isEmpty) return;
-            Navigator.of(context).push(
-              MaterialPageRoute<void>(
-                builder: (_) =>
-                    CommentPage(api: player.api, mixsongid: mixsongid),
-              ),
-            );
-          },
-          child: const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-            child: Icon(
-              Icons.comment_outlined,
-              size: 20,
-              color: Colors.white54,
+    Widget buttons(List<PlayerActionId> ids) => PlayerQuickActionBar(
+      actions: [
+        for (final id in ids)
+          for (final action in actions)
+            if (action.id == id && action.available(player, song)) action,
+      ],
+      player: player,
+      size: 48,
+      color: Colors.white,
+      editing: editing,
+      onQualitySelected: (quality) => _applyAudioQuality(player, quality),
+    );
+    return Row(
+      children: [
+        if (_canComment(song))
+          SizedBox.square(
+            dimension: 48,
+            child: IconButton(
+              tooltip: '评论',
+              color: Colors.white.withValues(alpha: .82),
+              iconSize: 21,
+              onPressed: editing
+                  ? null
+                  : () => _openComments(context, player, song),
+              icon: const Icon(Icons.chat_bubble_outline_rounded),
             ),
           ),
-        ),
-      ),
+        buttons([PlayerActionId.addToPlaylist]),
+        const Spacer(),
+        buttons([PlayerActionId.audioQuality, PlayerActionId.audioEffects]),
+      ],
     );
   }
 }
