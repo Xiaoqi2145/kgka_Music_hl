@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:kgka_music_hl/models/music_models.dart';
 import 'package:kgka_music_hl/services/music_audio_handler.dart';
 
 class _Player implements AudioPlayer {
@@ -40,7 +41,8 @@ class _Player implements AudioPlayer {
       return event.updatePosition;
     }
     final projected =
-        event.updatePosition + DateTime.now().difference(event.updateTime);
+        event.updatePosition +
+        DateTime.now().difference(event.updateTime) * speed;
     return projected <= event.duration! ? projected : event.duration!;
   }
 
@@ -52,7 +54,19 @@ class _Player implements AudioPlayer {
   @override
   PlayerEvent get playerEvent => _event;
 
+  Song? source;
+  @override
+  SequenceState get sequenceState => SequenceState(
+    sequence: [AudioSource.uri(Uri.parse('file:///track.mp3'), tag: source)],
+    currentIndex: 0,
+    shuffleIndices: [0],
+    shuffleModeEnabled: false,
+    loopMode: LoopMode.off,
+  );
+
   void emit({
+    Duration? duration,
+    int? index,
     required bool playing,
     ProcessingState? state,
     Duration? position,
@@ -63,6 +77,8 @@ class _Player implements AudioPlayer {
       playing: playing,
       playbackEvent: _event.playbackEvent.copyWith(
         processingState: state,
+        duration: duration,
+        currentIndex: index,
         updatePosition: position,
         bufferedPosition: bufferedPosition,
         updateTime: updateTime,
@@ -308,4 +324,161 @@ void main() {
     expect(states, hasLength(2));
     expect(handler.playbackState.value.speed, 1.5);
   });
+
+  const a = Song(
+    id: 'a',
+    title: 'A',
+    artist: 'artist',
+    hash: 'A',
+    duration: Duration(seconds: 180),
+  );
+  const b = Song(id: 'b', title: 'B', artist: 'artist', hash: 'B');
+
+  test(
+    'gapless commit resets progress even when queue index and playing stay unchanged',
+    () async {
+      final now = DateTime.now();
+      player.source = a;
+      player.emit(
+        playing: true,
+        state: ProcessingState.ready,
+        position: const Duration(seconds: 179),
+        duration: a.duration,
+        updateTime: now,
+        index: 0,
+      );
+      handler.setCurrentMediaItem(a);
+      final previous = player.playerEvent.playbackEvent;
+      player.source = b;
+      player.emit(
+        playing: true,
+        state: ProcessingState.ready,
+        position: Duration.zero,
+        duration: const Duration(seconds: 188),
+        updateTime: now,
+        index: 1,
+      );
+      player.discontinuities.add(
+        PositionDiscontinuity(
+          PositionDiscontinuityReason.autoAdvance,
+          previous,
+          player.playerEvent.playbackEvent,
+        ),
+      );
+      handler.setCurrentMediaItem(b);
+      await handler.setSongQueue(queueSongs: [b], queueIndex: 0);
+      await drain();
+      final state = handler.playbackState.value;
+      expect(handler.mediaItem.value?.id, 'B');
+      expect(handler.mediaItem.value?.duration, const Duration(seconds: 188));
+      expect(state.updatePosition, Duration.zero);
+      expect(state.queueIndex, 0);
+      expect(state.controls[1], MediaControl.pause);
+    },
+  );
+
+  test(
+    'commit forces a new baseline below drift threshold even for the same song',
+    () async {
+      final now = DateTime.now();
+      player.emit(
+        playing: true,
+        state: ProcessingState.ready,
+        position: const Duration(milliseconds: 320),
+        updateTime: now,
+      );
+      handler.setCurrentMediaItem(a);
+      player.emit(
+        playing: true,
+        state: ProcessingState.ready,
+        position: Duration.zero,
+        updateTime: now,
+      );
+      expect(
+        handler.playbackState.value.updatePosition,
+        const Duration(milliseconds: 320),
+      );
+      handler.setCurrentMediaItem(a);
+      expect(handler.playbackState.value.updatePosition, Duration.zero);
+    },
+  );
+
+  test(
+    'late decoder duration survives queue edits and ignores an uncommitted source',
+    () async {
+      player.source = a;
+      player.emit(playing: false, state: ProcessingState.ready);
+      handler.setCurrentMediaItem(a);
+      expect(handler.mediaItem.value?.duration, a.duration);
+      const decoded = Duration(seconds: 190);
+      player.emit(playing: false, duration: decoded);
+      expect(handler.mediaItem.value?.duration, decoded);
+      await handler.replaceSongQueue(
+        queueSongs: [a, b],
+        queueIndex: 0,
+        currentSong: a,
+      );
+      expect(handler.mediaItem.value?.duration, decoded);
+      player.emit(playing: false, duration: Duration.zero);
+      expect(handler.mediaItem.value?.duration, decoded);
+      player.source = b;
+      player.emit(playing: false, duration: const Duration(seconds: 55));
+      expect(handler.mediaItem.value?.duration, decoded);
+    },
+  );
+
+  test(
+    'correct only drift beyond 500ms using native timestamps and playback speed',
+    () async {
+      final start = DateTime.now();
+      player.speed = 2;
+      player.emit(
+        playing: true,
+        state: ProcessingState.ready,
+        position: const Duration(seconds: 10),
+        updateTime: start,
+      );
+      await drain();
+      states.clear();
+      void sample(int seconds, int ms) => player.emit(
+        playing: true,
+        position: Duration(milliseconds: ms),
+        updateTime: start.add(Duration(seconds: seconds)),
+      );
+      sample(1, 12000);
+      sample(2, 14500);
+      await drain();
+      expect(states, isEmpty);
+      sample(3, 16501);
+      sample(4, 18501);
+      sample(5, 19000);
+      await drain();
+      expect(states.map((s) => s.updatePosition.inMilliseconds), [
+        16501,
+        19000,
+      ]);
+    },
+  );
+
+  test(
+    'notification transport forwards seek and skip actions exactly once',
+    () async {
+      final calls = <String>[];
+      handler.attachTransportControls(
+        onNext: () async {
+          calls.add('next');
+        },
+        onPrevious: () async {
+          calls.add('previous');
+        },
+        onSeek: (p) async {
+          calls.add(p.inSeconds.toString());
+        },
+      );
+      await handler.skipToNext();
+      await handler.skipToPrevious();
+      await handler.seek(const Duration(seconds: 37));
+      expect(calls, ['next', 'previous', '37']);
+    },
+  );
 }

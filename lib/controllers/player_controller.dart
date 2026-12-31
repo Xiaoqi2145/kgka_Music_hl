@@ -844,10 +844,12 @@ class PlayerController extends ChangeNotifier {
     if (_isScrubbing) {
       return position;
     }
-    if (!isPlaying) {
+    if (!isPlaying ||
+        isBuffering ||
+        audioPlayer.processingState != ProcessingState.ready) {
       return position;
     }
-    final value = position + _positionClock.elapsed;
+    final value = position + _positionClock.elapsed * playbackSpeed;
     if (duration > Duration.zero && value > duration) {
       return duration;
     }
@@ -1374,8 +1376,13 @@ class PlayerController extends ChangeNotifier {
     _lastDesktopLyricIndex = -1;
     final event = audioPlayer.playbackEvent;
     _lastMediaEventTime = event.updateTime;
-    duration = event.duration ?? Duration.zero;
-    _setPositionBase(start, playing: false);
+    duration = _mediaDuration(event, song.duration ?? Duration.zero);
+    final advancing =
+        audioPlayer.playing && event.processingState == ProcessingState.ready;
+    _setPositionBase(
+      advancing ? audioPlayer.position : start,
+      playing: advancing,
+    );
     _resetProgressWatch();
     _audioHandler.setCurrentMediaItem(song);
     if (isPersonalFmActive) {
@@ -2081,6 +2088,11 @@ class PlayerController extends ChangeNotifier {
   double? get autoAdvanceSuccessRate =>
       nativeCompletions == 0 ? null : autoAdvanceCommits / nativeCompletions;
 
+  Duration _mediaDuration(PlaybackEvent event, Duration fallback) {
+    final decoded = event.duration;
+    return decoded != null && decoded > Duration.zero ? decoded : fallback;
+  }
+
   void _onPlaybackEvent(PlaybackEvent event) {
     // just_audio exposes no native entry ID. With one controlled source, accept
     // only the live playback snapshot for the acknowledged load, never a queued
@@ -2105,13 +2117,13 @@ class PlayerController extends ChangeNotifier {
           event.processingState == ProcessingState.completed) {
         _fmCompleted = true;
       } else if (_nativeSourceIsCommitted) {
-        duration = event.duration ?? Duration.zero;
-        _setPositionBase(event.updatePosition, playing: isPlaying);
+        duration = _mediaDuration(event, duration);
+        _setPositionBase(audioPlayer.position, playing: isPlaying);
       }
       return;
     }
-    duration = event.duration ?? Duration.zero;
-    _setPositionBase(event.updatePosition, playing: isPlaying);
+    duration = _mediaDuration(event, duration);
+    _setPositionBase(audioPlayer.position, playing: isPlaying);
     final lease = _transitions.lease;
     notifyListeners();
     if (event.processingState == ProcessingState.completed &&
@@ -2933,6 +2945,8 @@ class PlayerController extends ChangeNotifier {
       return;
     }
     _breakListeningContinuity();
+    // 先按旧倍速结算，再从同一位置开始使用新倍速。
+    _setPositionBase(smoothPosition, playing: isPlaying);
     playbackSpeed = clamped;
     await audioPlayer.setSpeed(clamped);
     final prefs = await SharedPreferences.getInstance();
@@ -4869,7 +4883,9 @@ class PlayerController extends ChangeNotifier {
     _positionClock
       ..stop()
       ..reset();
-    if (playing) {
+    if (playing &&
+        !isBuffering &&
+        audioPlayer.processingState == ProcessingState.ready) {
       _positionClock.start();
     }
   }

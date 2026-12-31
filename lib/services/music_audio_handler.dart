@@ -14,6 +14,7 @@ import 'shared_playback_source.dart';
 class MusicAudioHandler extends BaseAudioHandler
     with QueueHandler, SeekHandler {
   static const _queueWindowRadius = 25;
+  static const _maxPositionDrift = Duration(milliseconds: 500);
   static const _bufferPublishStep = Duration(seconds: 30);
   static const _playControls = <MediaControl>[
     MediaControl.skipToPrevious,
@@ -190,9 +191,35 @@ class MusicAudioHandler extends BaseAudioHandler
     });
   }
 
-  /// Only the controller commit publishes the current media identity.
+  Song? _committedSong;
+  Duration? _decodedDuration;
+
+  /// 以正式提交为准，原生无缝切歌、同曲重播都可能没有播放状态变化。
   void setCurrentMediaItem(Song song) {
+    final snapshot = audioPlayer.playerEvent;
+    _committedSong = song;
+    _decodedDuration = _positiveDuration(snapshot.playbackEvent.duration);
     mediaItem.add(_mediaItemFor(song));
+    _publishPlaybackState(snapshot, newEntry: true);
+  }
+
+  Duration? _positiveDuration(Duration? value) =>
+      value != null && value > Duration.zero ? value : null;
+
+  void _syncDecodedDuration(PlaybackEvent event) {
+    final song = _committedSong;
+    final duration = _positiveDuration(event.duration);
+    if (song == null ||
+        duration == null ||
+        duration == _decodedDuration ||
+        !identical(event, audioPlayer.playerEvent.playbackEvent) ||
+        !identical(audioPlayer.sequenceState.currentSource?.tag, song)) {
+      return;
+    }
+    _decodedDuration = duration;
+    if (mediaItem.value?.duration != duration) {
+      mediaItem.add(_mediaItemFor(song));
+    }
   }
 
   // ===== 无缝播放（原生边界交接） =====
@@ -349,7 +376,17 @@ class MusicAudioHandler extends BaseAudioHandler
     );
   }
 
-  void _publishPlaybackState(PlayerEvent event) {
+  // 在同一个原生采样时刻比较，避免事件传递耗时和倍速造成假偏差。
+  bool _positionDrifted(PlaybackEvent event) {
+    final elapsed = event.updateTime.difference(_lastPositionTime);
+    final expected = _lastPlaying
+        ? _lastPosition + elapsed * _lastSpeed
+        : _lastPosition;
+    return (event.updatePosition - expected).abs() > _maxPositionDrift;
+  }
+
+  void _publishPlaybackState(PlayerEvent event, {bool newEntry = false}) {
+    if (!newEntry) _syncDecodedDuration(event.playbackEvent);
     final nativeState = event.playbackEvent.processingState;
     // idle tears down audio_service's media session and notification. A play
     // request can precede native loading/recovery; keep the service alive
@@ -361,10 +398,13 @@ class MusicAudioHandler extends BaseAudioHandler
         event.playbackEvent.bufferedPosition.inSeconds ~/
         _bufferPublishStep.inSeconds;
     final continuous =
+        !newEntry &&
         processingState == AudioProcessingState.ready &&
         _lastProcessingState == AudioProcessingState.ready &&
         event.playing == _lastPlaying &&
-        _lastPublished != null;
+        _lastPublished != null &&
+        audioPlayer.speed == _lastSpeed &&
+        !_positionDrifted(event.playbackEvent);
     if (!continuous) {
       // A play/pause transition changes how audio_service projects the
       // baseline: while paused it returns updatePosition verbatim. The
@@ -502,6 +542,8 @@ class MusicAudioHandler extends BaseAudioHandler
     onPlaybackIntent?.call(false);
     invalidatePendingPlay();
     final generation = _transportGeneration;
+    _committedSong = null;
+    _decodedDuration = null;
     await audioPlayer.stop();
     _publishPlaybackState(audioPlayer.playerEvent);
     if (generation == _transportGeneration) await _releaseFocus();
@@ -537,7 +579,9 @@ class MusicAudioHandler extends BaseAudioHandler
       album: song.albumName,
       title: song.title,
       artist: song.artist,
-      duration: song.duration,
+      duration: identical(song, _committedSong)
+          ? _decodedDuration ?? song.duration
+          : song.duration,
       artUri: song.coverUrl == null ? null : Uri.tryParse(song.coverUrl!),
       extras: {'hash': song.hash, 'songId': song.id},
     );

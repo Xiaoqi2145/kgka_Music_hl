@@ -1086,6 +1086,29 @@ void main() {
   );
 
   test(
+    'smooth progress uses playback speed and freezes while buffering',
+    () async {
+      await setup();
+      final player = handler.audioPlayer;
+      await controller.setPlaybackSpeed(2);
+      const base = Duration(seconds: 12);
+      final clock = Stopwatch()..start();
+      player.emitNative(ProcessingState.ready, position: base);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final delta = controller.smoothPosition - base;
+      expect(delta.inMilliseconds, closeTo(clock.elapsedMilliseconds * 2, 40));
+      player.emitNative(ProcessingState.buffering, position: base);
+      player.states.add(PlayerState(true, ProcessingState.buffering));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(controller.smoothPosition, base);
+      player.emitNative(ProcessingState.ready, position: base);
+      player.states.add(PlayerState(true, ProcessingState.ready));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(controller.smoothPosition, greaterThan(base));
+    },
+  );
+
+  test(
     'old tail position duration completed snapshots cannot skip B',
     () async {
       await setup();
