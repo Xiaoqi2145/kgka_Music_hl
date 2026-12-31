@@ -3,6 +3,28 @@ import 'package:kgka_music_hl/models/music_models.dart';
 import 'package:kgka_music_hl/services/playlist_cache_keys.dart';
 
 void main() {
+  test('playlist freshness depends on library membership and kind', () {
+    Duration ttl({
+      int? type,
+      bool inLibrary = true,
+      bool album = false,
+      bool liked = false,
+    }) => PlaylistCacheKeys.ttl(
+      PlaylistSummary(
+        id: '1',
+        title: 'list',
+        sourceGlobalId: album ? null : '1',
+        type: type,
+        isDefault: liked ? 2 : null,
+      ),
+      inLibrary: inLibrary,
+    );
+    expect(ttl(liked: true), const Duration(minutes: 5));
+    expect(ttl(type: 0), const Duration(minutes: 15));
+    expect(ttl(type: 1), const Duration(hours: 1));
+    expect(ttl(inLibrary: false), const Duration(hours: 2));
+    expect(ttl(album: true), const Duration(days: 7));
+  });
   test('page and full-song keys use one canonical id', () {
     final playlist = PlaylistSummary(
       id: 'gid',

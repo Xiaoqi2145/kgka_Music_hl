@@ -74,6 +74,7 @@ class AuthController extends ChangeNotifier {
   }
 
   final Set<String> _likedHashes = {};
+  bool _hasLikedSnapshot = false;
   ({(String, int, int) playlist, String? url})? _likedCover;
 
   /// 正在进行中的「我喜欢」封面拉取。
@@ -89,9 +90,6 @@ class AuthController extends ChangeNotifier {
     Future<void> future,
   })?
   _likedCoverJob;
-
-  /// 上一次成功写入磁盘的歌单列表，用于跳过内容相同的重复写盘。
-  List<PlaylistSummary>? _playlistCacheSnapshot;
 
   bool get isLoggedIn => session?.isValid == true;
 
@@ -132,7 +130,7 @@ class AuthController extends ChangeNotifier {
         rethrow;
       }
       notifyListeners();
-      unawaited(_refreshLikedCover());
+      unawaited(_refreshLikedCover().catchError((Object _) {}));
     });
   }
 
@@ -259,9 +257,16 @@ class AuthController extends ChangeNotifier {
 
   Future<List<Song>?> readCachedPlaylistOrder(
     PlaylistOrderTarget target,
+  ) async => (await cachedPlaylistOrder(target))?.data;
+
+  Future<CacheResult<List<Song>>?> cachedPlaylistOrder(
+    PlaylistOrderTarget target,
   ) async {
     final cached = await _cacheService.read(
       PlaylistCacheKeys.cloudOrder(target.userId, target.listId),
+      ttl: target.listId == likedPlaylist?.listId
+          ? AppConfig.likedSongsTtl
+          : AppConfig.createdPlaylistTtl,
       decode: (json) => json,
     );
     final data = cached?.data;
@@ -271,9 +276,14 @@ class AuthController extends ChangeNotifier {
       return null;
     }
     final songs = data['songs'];
-    return songs is List
-        ? songs.whereType<Map<String, dynamic>>().map(Song.fromCache).toList()
-        : null;
+    if (songs is! List) return null;
+    return CacheResult(
+      data: songs
+          .whereType<Map<String, dynamic>>()
+          .map(Song.fromCache)
+          .toList(),
+      isStale: cached!.isStale,
+    );
   }
 
   Future<PlaylistOrderSnapshot> refreshPlaylistOrder(
@@ -328,7 +338,7 @@ class AuthController extends ChangeNotifier {
         if (isCurrent() && item.isLikedPlaylist) {
           final cover = firstPlaylistSongCover(result.songs);
           if (cover == null && result.songs.isNotEmpty) {
-            unawaited(_refreshLikedCover());
+            unawaited(_refreshLikedCover().catchError((Object _) {}));
           } else {
             await _setLikedCover(cover);
           }
@@ -398,6 +408,7 @@ class AuthController extends ChangeNotifier {
         name: playlist.title,
         globalCollectionId: playlist.id,
       );
+      await _invalidatePlaylistCache(playlist);
       playlists = await _loadUserPlaylistsWithCache();
     });
   }
@@ -411,7 +422,7 @@ class AuthController extends ChangeNotifier {
         await _api.deletePlaylist(listId);
         await _invalidatePlaylistCache(target);
         playlists = await _loadUserPlaylistsWithCache();
-        await _syncLikedSongs();
+        await _syncLikedSongs().catchError((Object _) {});
       }),
     );
   }
@@ -428,7 +439,7 @@ class AuthController extends ChangeNotifier {
         if (target.isLikedPlaylist) {
           _likedHashes.add(song.hash);
           await _persistLikedHashes();
-          unawaited(_refreshLikedCover());
+          unawaited(_refreshLikedCover().catchError((Object _) {}));
         }
       }),
     );
@@ -449,7 +460,7 @@ class AuthController extends ChangeNotifier {
         if (target.isLikedPlaylist) {
           _likedHashes.remove(song.hash);
           await _persistLikedHashes();
-          unawaited(_refreshLikedCover());
+          unawaited(_refreshLikedCover().catchError((Object _) {}));
         }
       }),
     );
@@ -473,24 +484,29 @@ class AuthController extends ChangeNotifier {
       session = restored;
       _api.setSession(restored);
 
-      try {
-        final refreshed = await _api.refreshToken();
-        if (storedUserId != null &&
-            refreshed.userId != null &&
-            storedUserId != refreshed.userId) {
-          await _clearSession();
-          return;
+      if (!await _cacheService.offline) {
+        try {
+          final refreshed = await _api.refreshToken();
+          if (storedUserId != null &&
+              refreshed.userId != null &&
+              storedUserId != refreshed.userId) {
+            await _clearSession();
+            return;
+          }
+          session = refreshed;
+          _api.setSession(refreshed);
+          await prefs.setString(_tokenKey, refreshed.token ?? '');
+          await prefs.setString(_t1Key, refreshed.t1 ?? '');
+          await prefs.setString(_userIdKey, refreshed.userId ?? '');
+        } catch (_) {
+          // /login/token failed, continue with stored token
         }
-        session = refreshed;
-        _api.setSession(refreshed);
-        await prefs.setString(_tokenKey, refreshed.token ?? '');
-        await prefs.setString(_t1Key, refreshed.t1 ?? '');
-        await prefs.setString(_userIdKey, refreshed.userId ?? '');
-      } catch (_) {
-        // /login/token failed, continue with stored token
       }
 
-      playlists = await _loadCachedPlaylists();
+      var listsStale = true;
+      playlists = await _loadCachedPlaylists(
+        onRead: (stale) => listsStale = stale,
+      );
       await _restoreLikedCover(prefs);
       await _loadLikedHashes();
       // 先读缓存的用户信息，静默刷新由 refreshProfile 完成
@@ -505,8 +521,15 @@ class AuthController extends ChangeNotifier {
       // 缓存数据已就绪，立即通知 UI 显示，API 刷新在后台进行
       isRestoring = false;
       notifyListeners();
-      await refreshProfile(silent: true);
-      _vipBackgroundTask.schedule(session);
+      await _refreshAccount(
+        silent: true,
+        force: false,
+        needProfile: cachedProfile == null || cachedProfile.isStale,
+        needLists: listsStale,
+      );
+      if (!await _cacheService.offline) {
+        _vipBackgroundTask.schedule(session);
+      }
     } catch (error) {
       errorMessage = error.toString();
     } finally {
@@ -639,14 +662,118 @@ class AuthController extends ChangeNotifier {
     return result;
   }
 
-  Future<void> refreshProfile({bool silent = false}) async {
+  Future<void> refreshExpiredAccount() async {
+    if (_disposed || !isLoggedIn || isRestoring || isLoading) return;
+    final user = session?.userId;
+    final profileCache = await _cacheService.read(
+      _userCacheKey,
+      decode: UserProfile.fromCache,
+      ttl: AppConfig.userProfileTtl,
+    );
+    final lists = await _cacheService.read(
+      _playlistCacheKeyV2,
+      decode: (json) => json['playlists'] as List,
+      ttl: AppConfig.userPlaylistsTtl,
+    );
+    if (_disposed || !isLoggedIn || session?.userId != user || isLoading) {
+      return;
+    }
+    await _refreshAccount(
+      silent: true,
+      force: false,
+      needProfile:
+          profile == null || profileCache == null || profileCache.isStale,
+      needLists: lists == null || lists.isStale,
+    );
+  }
+
+  Future<void> refreshProfile({bool silent = false}) => _refreshAccount(
+    silent: silent,
+    force: true,
+    needProfile: true,
+    needLists: true,
+  );
+
+  String get _likedSyncKey =>
+      'cache_user_liked_sync_${session?.userId}_${likedPlaylist?.id}';
+
+  Future<void> _refreshAccount({
+    required bool silent,
+    required bool force,
+    required bool needProfile,
+    required bool needLists,
+  }) async {
+    final owner = session?.userId;
+    final revision = _api.accountRevision;
+    bool current() =>
+        !_disposed &&
+        session?.userId == owner &&
+        revision == _api.accountRevision;
     await _run(() async {
-      profile = await _api.userDetail();
-      if (profile != null) {
-        await _cacheService.write(_userCacheKey, profile!.toCache());
+      Object? failure;
+      Future<void> attempt(Future<void> Function() action) async {
+        try {
+          await action();
+        } catch (error) {
+          failure ??= error;
+        }
       }
-      playlists = await _loadUserPlaylistsWithCache();
-      await _syncLikedSongs();
+
+      if (!force && await _cacheService.offline) return;
+      if (!current()) return;
+      if (needProfile) {
+        await attempt(() async {
+          final key = _userCacheKey;
+          final fresh = await _cacheService.revalidate<UserProfile>(
+            key,
+            _api.userDetail,
+            force: force,
+            publish: (value) async {
+              if (current()) await _cacheService.write(key, value.toCache());
+            },
+          );
+          if (current()) profile = fresh;
+        });
+      }
+      if (!current()) return;
+      if (needLists) {
+        await attempt(() async {
+          final fresh = await _cacheService.revalidate(
+            _playlistCacheKeyV2,
+            _loadUserPlaylistsWithCache,
+            force: force,
+          );
+          if (current()) playlists = fresh;
+        });
+      }
+      if (!current()) return;
+      if (likedPlaylist != null) {
+        final key = _likedSyncKey;
+        final stamp = force
+            ? null
+            : await _cacheService.read(
+                key,
+                decode: (json) => json['apiBase'],
+                ttl: AppConfig.likedSongsTtl,
+              );
+        if (current() &&
+            (stamp == null ||
+                stamp.isStale ||
+                stamp.data != AppConfig.effectiveBaseUrl ||
+                !_hasLikedSnapshot)) {
+          await attempt(
+            () => _cacheService.revalidate<void>(
+              key,
+              _syncLikedSongs,
+              force: force,
+            ),
+          );
+        }
+      }
+      if (failure != null &&
+          (!silent || (profile == null && playlists.isEmpty))) {
+        throw failure!;
+      }
     }, silent: silent);
   }
 
@@ -714,29 +841,33 @@ class AuthController extends ChangeNotifier {
     final coverPlaylist = _likedCoverPlaylist;
     if (playlist == null || coverPlaylist == null) return;
 
-    try {
-      await _likedCoverRequest(
-        playlist.id,
-        coverPlaylist,
-        (songs) async {
-          if (songs.isEmpty) {
-            await _setLikedCover(null);
-          } else {
-            final cover = firstPlaylistSongCover(songs);
-            await _setLikedCover(cover ?? playlist.coverUrl);
-          }
-          _applyLikedSongs(songs);
-        },
-        onPartial: (songs) {
+    await _likedCoverRequest(
+      playlist.id,
+      coverPlaylist,
+      (songs) async {
+        if (songs.isEmpty) {
+          await _setLikedCover(null);
+        } else {
           final cover = firstPlaylistSongCover(songs);
-          if (cover != null) unawaited(_setLikedCover(cover));
-        },
-        fullList: true,
-      );
-      await _persistLikedHashes();
-    } catch (_) {
-      await _loadLikedHashes();
-    }
+          await _setLikedCover(cover ?? playlist.coverUrl);
+        }
+        if (coverPlaylist != _likedCoverPlaylist) return;
+        _applyLikedSongs(songs);
+        final key = _likedSyncKey;
+        await _persistLikedHashes();
+        if (coverPlaylist == _likedCoverPlaylist) {
+          _hasLikedSnapshot = true;
+          await _cacheService.write(key, {
+            'apiBase': AppConfig.effectiveBaseUrl,
+          });
+        }
+      },
+      onPartial: (songs) {
+        final cover = firstPlaylistSongCover(songs);
+        if (cover != null) unawaited(_setLikedCover(cover));
+      },
+      fullList: true,
+    );
   }
 
   /// 按需拉取整份「我喜欢」列表，并在 [store] 中处理结果。
@@ -781,9 +912,11 @@ class AuthController extends ChangeNotifier {
     );
     _likedCoverJob = job;
     unawaited(
-      future.whenComplete(() {
-        if (identical(_likedCoverJob, job)) _likedCoverJob = null;
-      }),
+      future
+          .whenComplete(() {
+            if (identical(_likedCoverJob, job)) _likedCoverJob = null;
+          })
+          .catchError((Object _) {}),
     );
     return future;
   }
@@ -819,7 +952,8 @@ class AuthController extends ChangeNotifier {
         if (!fullList && firstPlaylistSongCover(songs) != null) break;
       }
     } catch (_) {
-      // 歌单暂时不可用时保留上一次的封面，不把界面打回占位图。
+      // 完整同步的失败必须交给缓存层冷却，封面预取则静默保留旧图。
+      if (fullList) rethrow;
       return;
     }
 
@@ -917,6 +1051,7 @@ class AuthController extends ChangeNotifier {
       final list = jsonDecode(raw);
       if (list is List) {
         _likedHashes.addAll(list.whereType<String>());
+        _hasLikedSnapshot = true;
       }
     } catch (_) {}
   }
@@ -944,7 +1079,9 @@ class AuthController extends ChangeNotifier {
 
   Future<List<PlaylistSummary>> _loadUserPlaylistsWithCache() async {
     final prefs = await SharedPreferences.getInstance();
+    final owner = session?.userId;
     final fetched = await _api.userPlaylists(pageSize: 100);
+    if (_disposed || session?.userId != owner) return playlists;
 
     if (fetched.isNotEmpty) {
       await prefs.setInt(_playlistEmptyCountKey, 0);
@@ -960,13 +1097,14 @@ class AuthController extends ChangeNotifier {
       return cached;
     }
 
-    // 清理旧 key 与 CacheService 索引
-    await prefs.remove(_playlistCacheKey);
-    await _cacheService.remove(_playlistCacheKeyV2);
+    // 已确认的空列表也应享受完整的刷新间隔。
+    await _saveCachedPlaylists(const []);
     return const [];
   }
 
-  Future<List<PlaylistSummary>> _loadCachedPlaylists() async {
+  Future<List<PlaylistSummary>> _loadCachedPlaylists({
+    void Function(bool)? onRead,
+  }) async {
     final cached = await _cacheService.read<List<PlaylistSummary>>(
       _playlistCacheKeyV2,
       decode: (json) => (json['playlists'] as List? ?? const [])
@@ -974,8 +1112,9 @@ class AuthController extends ChangeNotifier {
           .map(PlaylistSummary.fromCache)
           .where((playlist) => playlist.id.isNotEmpty)
           .toList(),
-      ttl: AppConfig.userProfileTtl,
+      ttl: AppConfig.userPlaylistsTtl,
     );
+    onRead?.call(cached?.isStale ?? true);
     if (cached != null) {
       // V2 已存在，旧缓存只清理一次，不再回退读取。
       final prefs = await SharedPreferences.getInstance();
@@ -1010,21 +1149,13 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> _saveCachedPlaylists(List<PlaylistSummary> playlists) async {
-    // 数据没变就不重写：否则每次冷启动都会把同一份歌单列表重新落盘一遍。
-    if (_samePlaylistCache(_playlistCacheSnapshot, playlists)) return;
+    // 成功校验后即使内容不变也要更新 savedAt。
     await _cacheService.write(_playlistCacheKeyV2, {
       'playlists': playlists.map((p) => p.toCache()).toList(),
     });
-    _playlistCacheSnapshot = List<PlaylistSummary>.unmodifiable(playlists);
     // 新缓存写入后清理旧 SharedPreferences key，避免长期双轨存储。
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_playlistCacheKey);
-  }
-
-  /// 判断磁盘上的缓存内容是否与待写入数据完全一致。
-  bool _samePlaylistCache(List<PlaylistSummary>? a, List<PlaylistSummary> b) {
-    if (a == null) return false;
-    return _samePlaylists(a, b);
   }
 
   String get _playlistCacheKey {
@@ -1066,7 +1197,7 @@ class AuthController extends ChangeNotifier {
   void _resetLikedCaches() {
     _likedCover = null;
     _likedCoverJob = null;
-    _playlistCacheSnapshot = null;
+    _hasLikedSnapshot = false;
   }
 
   Future<void> _run(

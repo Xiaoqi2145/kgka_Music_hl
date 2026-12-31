@@ -3,7 +3,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../config/app_config.dart';
 import '../../controllers/auth_controller.dart';
 import '../../controllers/player_controller.dart';
 import '../../models/music_models.dart';
@@ -156,6 +155,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
   bool _isMutating = false;
   bool _isSearching = false;
   bool _isLoadingAllSongs = false;
+  bool _refreshFullList = false;
   bool _allSongsLoaded = false;
   Future<List<Song>>? _fullSongsFuture;
   int _queueLoadGeneration = 0;
@@ -328,6 +328,14 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
 
   bool get _isAlbum => widget.playlist.isCollectedAlbum;
 
+  Duration get _cacheTtl {
+    final item = widget.auth.findUserPlaylist(widget.playlist);
+    return PlaylistCacheKeys.ttl(
+      item ?? widget.playlist,
+      inLibrary: item != null,
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -476,7 +484,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
       final fullCached = await widget.cache.read<Map<String, dynamic>>(
         fullCacheKey,
         decode: (json) => json,
-        ttl: AppConfig.playlistDetailTtl,
+        ttl: _cacheTtl,
       );
       if (!isCurrent()) return List<Song>.of(_songs);
       if (fullCached != null) {
@@ -496,38 +504,50 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
             (index) => index,
           ).every((index) => _songs[index].hash == candidateSongs[index].hash);
       List<Song> allSongs;
-      if (cachedSongs != null &&
+      if (!_refreshFullList &&
+          cachedSongs != null &&
           !fullCached!.isStale &&
-          cachedMatchesCurrentPrefix) {
+          cachedMatchesCurrentPrefix &&
+          (_currentPlaylist.songCount == null ||
+              cachedSongs.length == _currentPlaylist.songCount)) {
         allSongs = cachedSongs;
       } else {
-        if (_isAlbum) {
-          allSongs = <Song>[];
-          var page = 1;
-          const pageSize = 200;
-          while (shouldCancel?.call() != true) {
-            final result = await widget.api.albumSongPage(
-              id,
-              page: page,
-              pageSize: pageSize,
-            );
-            allSongs.addAll(result.songs);
-            if (result.rawItemCount < pageSize) break;
-            page++;
-          }
-        } else {
-          allSongs = await widget.api.playlistSongs(
-            id,
-            fetchAll: true,
-            shouldCancel: shouldCancel,
-          );
-        }
+        final api = widget.api;
+        final album = _isAlbum;
+        allSongs = await widget.cache.revalidate<List<Song>>(
+          fullCacheKey,
+          () async {
+            if (!album) {
+              return api.playlistSongs(
+                id,
+                fetchAll: true,
+                shouldCancel: shouldCancel,
+              );
+            }
+            final songs = <Song>[];
+            var page = 1;
+            const pageSize = 200;
+            while (shouldCancel?.call() != true) {
+              final result = await api.albumSongPage(
+                id,
+                page: page,
+                pageSize: pageSize,
+              );
+              songs.addAll(result.songs);
+              if (result.rawItemCount < pageSize) break;
+              page++;
+            }
+            return songs;
+          },
+          force: _refreshFullList,
+        );
         if (!isCurrent()) {
           if (mounted && epoch == _cacheEpoch) {
             setState(() => _isLoadingAllSongs = false);
           }
           return allSongs;
         }
+        _refreshFullList = false;
         await widget.cache.write(fullCacheKey, {
           'songs': allSongs.map((s) => s.toCache()).toList(),
         });
@@ -599,8 +619,9 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     }
   }
 
-  Future<void> _loadInitial() async {
+  Future<void> _loadInitial({bool force = false}) async {
     _invalidateLoading();
+    _refreshFullList = force;
     final epoch = _cacheEpoch;
     bool isCurrent() => mounted && !_disposedForCacheEpoch(epoch);
 
@@ -618,13 +639,13 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
 
     final orderTarget = _playlistOrderTarget;
     if (orderTarget != null) {
-      List<Song>? cached;
+      CacheResult<List<Song>>? cached;
       try {
-        cached = await widget.auth.readCachedPlaylistOrder(orderTarget);
+        cached = await widget.auth.cachedPlaylistOrder(orderTarget);
       } on Exception catch (error) {
         debugPrint('无法读取歌单顺序缓存：$error');
       }
-      final cachedOrder = cached;
+      final cachedOrder = cached?.data;
       if (!isCurrent()) return;
       if (cachedOrder != null &&
           widget.auth.isPlaylistOrderCurrent(orderTarget)) {
@@ -636,11 +657,19 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
           _hasMore = false;
           _isInitialLoading = false;
         });
+        final expected = _libraryPlaylist.songCount;
+        if (!force &&
+            !cached!.isStale &&
+            (expected == null || expected == cachedOrder.length)) {
+          return;
+        }
       }
       try {
-        final cloudOrder = await widget.auth.refreshPlaylistOrder(
-          orderTarget,
-          isActive: isCurrent,
+        final auth = widget.auth;
+        final cloudOrder = await widget.cache.revalidate(
+          PlaylistCacheKeys.cloudOrder(orderTarget.userId, orderTarget.listId),
+          () => auth.refreshPlaylistOrder(orderTarget, isActive: isCurrent),
+          force: force,
         );
         if (!isCurrent()) return;
         if (!widget.auth.isPlaylistOrderCurrent(orderTarget)) {
@@ -650,7 +679,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         _info = _libraryPlaylist;
         _applyCloudOrder(cloudOrder.songs);
         return;
-      } on Exception {
+      } catch (_) {
         if (!isCurrent()) return;
         if (!widget.auth.isPlaylistOrderCurrent(orderTarget)) {
           unawaited(_loadInitial());
@@ -661,6 +690,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
       }
     }
 
+    final cache = widget.cache;
     final cacheKey = PlaylistCacheKeys.page(widget.playlist);
 
     // 先读缓存，命中则立即显示
@@ -669,7 +699,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
       cached = await widget.cache.read<Map<String, dynamic>>(
         cacheKey,
         decode: (json) => json,
-        ttl: AppConfig.playlistDetailTtl,
+        ttl: _cacheTtl,
       );
     } catch (_) {}
     if (!isCurrent()) return;
@@ -688,83 +718,68 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
               .toList(),
         );
         _songsVersion++;
+        _nextPage = 2;
+        _hasMore =
+            (cacheData['hasMore'] as bool?) ??
+            (_songs.length >= _pageSize &&
+                _songs.length < (_currentPlaylist.songCount ?? 1 << 31));
         _isInitialLoading = false;
       });
+      final expected = widget.auth.findUserPlaylist(widget.playlist)?.songCount;
+      if (!force &&
+          !cached.isStale &&
+          (expected == null || expected == _currentPlaylist.songCount)) {
+        return;
+      }
     }
 
     try {
-      if (_isAlbum) {
-        final songPage = await widget.api.albumSongPage(
-          widget.playlist.albumId ?? widget.playlist.id,
-          page: 1,
-          pageSize: _pageSize,
-        );
-        if (!mounted) return;
-        if (!isCurrent()) return;
-
-        setState(() {
-          final songs = songPage.songs;
-          // 增量替换：仅当网络数据与当前列表不同时才更新，
-          // 避免缓存已显示后网络刷新触发 clear+addAll 导致滚动位置重置。
-          final changed =
-              _songs.length != songs.length || !_listEquals(_songs, songs);
-          if (changed) {
-            _songs
-              ..clear()
-              ..addAll(songs);
-            _songsVersion++;
-          }
-          _nextPage = 2;
-          _hasMore =
-              _songs.length < (widget.playlist.songCount ?? 1 << 31) &&
-              songPage.rawItemCount == _pageSize;
-          _isInitialLoading = false;
-        });
-        if (!isCurrent()) return;
-        await widget.cache.write(cacheKey, {
-          'info': _currentPlaylist.toCache(),
-          'songs': songPage.songs.map((s) => s.toCache()).toList(),
-        });
-      } else {
-        final results = await Future.wait([
-          widget.api.playlistInfo(widget.playlist.id),
-          widget.api.playlistSongPage(
-            widget.playlist.id,
-            page: 1,
-            pageSize: _pageSize,
-          ),
-        ]);
-        if (!mounted) return;
-        if (!isCurrent()) return;
-
-        final info = results[0] as PlaylistSummary;
-        final songPage = results[1] as SongPage;
-        final songs = songPage.songs;
-        setState(() {
-          _info = info;
-          final songs = songPage.songs;
-          // 增量替换：仅当网络数据与当前列表不同时才更新，
-          // 避免缓存已显示后网络刷新触发 clear+addAll 导致滚动位置重置。
-          final changed =
-              _songs.length != songs.length || !_listEquals(_songs, songs);
-          if (changed) {
-            _songs
-              ..clear()
-              ..addAll(songs);
-            _songsVersion++;
-          }
-          _nextPage = 2;
-          _hasMore =
-              _songs.length < (info.songCount ?? 1 << 31) &&
-              songPage.rawItemCount == _pageSize;
-          _isInitialLoading = false;
-        });
-        if (!isCurrent()) return;
-        await widget.cache.write(cacheKey, {
-          'info': info.toCache(),
-          'songs': songs.map((s) => s.toCache()).toList(),
-        });
-      }
+      final api = widget.api;
+      final item = widget.playlist;
+      final album = _isAlbum;
+      bool hasMore(PlaylistSummary info, SongPage page) =>
+          page.rawItemCount == _pageSize &&
+          page.songs.length < (info.songCount ?? 1 << 31);
+      final (info, page) = await widget.cache
+          .revalidate<(PlaylistSummary, SongPage)>(
+            cacheKey,
+            () async {
+              if (album) {
+                return (
+                  item,
+                  await api.albumSongPage(
+                    item.albumId ?? item.id,
+                    page: 1,
+                    pageSize: _pageSize,
+                  ),
+                );
+              }
+              final results = await Future.wait([
+                api.playlistInfo(item.id),
+                api.playlistSongPage(item.id, page: 1, pageSize: _pageSize),
+              ]);
+              return (results[0] as PlaylistSummary, results[1] as SongPage);
+            },
+            force: force,
+            publish: (result) => cache.write(cacheKey, {
+              'info': result.$1.toCache(),
+              'songs': result.$2.songs.map((song) => song.toCache()).toList(),
+              'hasMore': hasMore(result.$1, result.$2),
+            }),
+          );
+      if (!isCurrent() || _allSongsLoaded) return;
+      setState(() {
+        _info = info;
+        if (!_listEquals(_songs, page.songs)) {
+          _songs
+            ..clear()
+            ..addAll(page.songs);
+          _songsVersion++;
+        }
+        _nextPage = 2;
+        _hasMore = hasMore(info, page);
+        _isInitialLoading = false;
+      });
     } catch (error) {
       if (!isCurrent()) return;
       if (cached != null) {
@@ -816,6 +831,19 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
     });
 
     try {
+      if (await widget.cache.offline) {
+        if (mounted && epoch == _cacheEpoch) {
+          await _loadAllSongs();
+          if (mounted && epoch == _cacheEpoch) {
+            setState(() {
+              _isLoadingMore = false;
+              _hasMore = false;
+            });
+          }
+        }
+        return;
+      }
+      if (!mounted || epoch != _cacheEpoch) return;
       final songPage = _isAlbum
           ? await widget.api.albumSongPage(
               widget.playlist.albumId ?? widget.playlist.id,
@@ -961,7 +989,13 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
 
   /// 显示歌单操作 BottomSheet（收藏/删除/取消收藏）。
   void _showPlaylistActionSheet() {
-    final options = <_ActionOption>[];
+    final options = <_ActionOption>[
+      _ActionOption(
+        icon: Icons.refresh_rounded,
+        title: _isAlbum ? '刷新专辑' : '刷新歌单',
+        onTap: () => _loadInitial(force: true),
+      ),
+    ];
     if (!_isAlbum && !_isInLibrary) {
       options.add(
         _ActionOption(
@@ -989,7 +1023,6 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
         ),
       );
     }
-    if (options.isEmpty) return;
 
     showModalBottomSheet<void>(
       context: context,
@@ -1184,8 +1217,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                             ),
                           ),
                         )
-                      else if ((!_isAlbum && !_isInLibrary) ||
-                          (_isInLibrary && !_libraryPlaylist.isLikedPlaylist))
+                      else
                         IconButton(
                           tooltip: '更多',
                           onPressed: _showPlaylistActionSheet,
@@ -1213,7 +1245,7 @@ class _PlaylistDetailPageState extends State<PlaylistDetailPage> {
                     child: _DetailError(
                       title: _isAlbum ? '专辑加载失败' : '歌单加载失败',
                       message: message,
-                      onRetry: _loadInitial,
+                      onRetry: () => _loadInitial(force: true),
                     ),
                   )
                 else ...[

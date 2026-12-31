@@ -41,7 +41,6 @@ class AppConfig {
   static const userProfileTtl = Duration(hours: 6);
   static const userPlaylistsTtl = Duration(minutes: 15);
   static const likedSongsTtl = Duration(minutes: 5);
-  static const playlistDetailTtl = Duration(hours: 24); // 歌单/专辑详情
   static const createdPlaylistTtl = Duration(minutes: 15);
   static const collectedPlaylistTtl = Duration(hours: 1);
   static const publicPlaylistTtl = Duration(hours: 2);

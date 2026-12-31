@@ -19,6 +19,7 @@ import 'services/cloud_playback_sync_service.dart';
 import 'services/download_service.dart';
 import 'services/music_audio_handler.dart';
 import 'services/music_api.dart';
+import 'services/network_status.dart';
 import 'ui/adaptive_layout.dart';
 import 'ui/app_theme.dart';
 import 'ui/pages/app_shell.dart';
@@ -97,7 +98,7 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _client = widget.client;
     _api = widget.api;
-    _cacheService = CacheService();
+    _cacheService = CacheService(networkStatus: readNetworkStatus);
     _downloadService = DownloadService();
     _downloads = DownloadController(_downloadService, _api);
     _auth = AuthController(_api, _cacheService);
@@ -169,6 +170,7 @@ class _KaMusicAppState extends State<KaMusicApp> with WidgetsBindingObserver {
     switch (state) {
       case AppLifecycleState.resumed:
         _player.setAppForeground(true);
+        unawaited(_auth.refreshExpiredAccount());
       case AppLifecycleState.inactive:
       case AppLifecycleState.paused:
       case AppLifecycleState.detached:

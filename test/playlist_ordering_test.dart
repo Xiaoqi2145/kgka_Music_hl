@@ -120,6 +120,7 @@ void main() {
   test('unchanged silent refresh does not notify listeners', () async {
     SharedPreferences.setMockInitialValues({});
     const login = LoginSession(userId: '7', token: 'test-token');
+    final calls = <String>[];
     const playlistPayload = {
       'listid': 12,
       'global_collection_id': 'liked',
@@ -130,6 +131,7 @@ void main() {
     final api = MusicApi(
       ApiClient(
         client: MockClient((request) async {
+          calls.add(request.url.path);
           switch (request.url.path) {
             case '/user/detail':
               return response({'userid': '7', 'nickname': '同名'});
@@ -154,6 +156,17 @@ void main() {
     addTearDown(cache.dispose);
 
     await auth.refreshProfile(silent: true);
+    auth.isRestoring = false;
+    calls.clear();
+    await auth.refreshExpiredAccount();
+    expect(calls, isEmpty);
+    cache.data.remove('cache_user_playlists_7');
+    await auth.refreshExpiredAccount();
+    expect(calls, ['/user/playlist']);
+    calls.clear();
+    cache.data.remove('cache_user_liked_sync_7_liked');
+    await auth.refreshExpiredAccount();
+    expect(calls, ['/playlist/track/all']);
     final playlistsAfterFirst = auth.playlists;
     var notifications = 0;
     auth.addListener(() => notifications++);
@@ -254,6 +267,7 @@ void main() {
     releaseTail.complete();
     await refresh;
 
+    cache.data.remove('cache_user_7'); // Force only the profile to refresh.
     restoring = true;
     final restored = AuthController(api, cache);
     addTearDown(restored.dispose);

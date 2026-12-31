@@ -1,3 +1,4 @@
+import '../config/app_config.dart';
 import '../models/music_models.dart';
 
 const String fullSongsCacheSuffix = '_full';
@@ -5,6 +6,15 @@ const String fullSongsCacheSuffix = '_full';
 /// Cache keys shared by the playlist detail reader and mutation invalidation.
 class PlaylistCacheKeys {
   const PlaylistCacheKeys._();
+
+  static Duration ttl(PlaylistSummary playlist, {required bool inLibrary}) {
+    if (playlist.isLikedPlaylist) return AppConfig.likedSongsTtl;
+    if (playlist.isCollectedAlbum) return AppConfig.albumTtl;
+    if (!inLibrary) return AppConfig.publicPlaylistTtl;
+    return playlist.isCreatedPlaylist
+        ? AppConfig.createdPlaylistTtl
+        : AppConfig.collectedPlaylistTtl;
+  }
 
   static String _id(PlaylistSummary playlist) =>
       playlist.albumId ?? playlist.id;
