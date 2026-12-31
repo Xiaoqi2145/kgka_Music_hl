@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:kgka_music_hl/core/api_client.dart';
 import 'package:kgka_music_hl/models/music_models.dart';
 import 'package:kgka_music_hl/models/personal_fm_models.dart';
@@ -62,6 +63,7 @@ PersonalFmBatch _batch(List<String> ids) =>
     PersonalFmBatch(tracks: ids.map(_track).toList(), status: 1, errorCode: 0);
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
   group('电台页准备候选（不自动开播）', () {
     test('空池时取一批推荐，但不激活会话、不选曲', () async {
       final api = _FakeApi()..nextBatch = _batch(['1', '2', '3']);

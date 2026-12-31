@@ -88,6 +88,25 @@ class PersonalFmTrack {
     return '${song.source.name}:${song.id}';
   }
 
+  // 队列展示仍用单个 dedupeKey，推荐过滤则对所有有效标识取交集。
+  Set<String> get identityKeys {
+    final keys = <String>{};
+    void add(String kind, String? value) {
+      final id = value?.trim().toLowerCase();
+      if (id != null && id.isNotEmpty && id != '0' && id != 'null') {
+        keys.add('$kind:$id');
+      }
+    }
+
+    add('mix', song.catalogId);
+    add('song', songId);
+    add('hash', song.hash);
+    return keys;
+  }
+
+  bool matches(PersonalFmTrack other) =>
+      identityKeys.any(other.identityKeys.contains);
+
   factory PersonalFmTrack.fromJson(Map<String, dynamic> json) {
     final recInfo = asMap(json['rec_song_info']);
     final transParam = asMap(json['trans_param']);

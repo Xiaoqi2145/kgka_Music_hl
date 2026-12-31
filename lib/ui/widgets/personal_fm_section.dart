@@ -269,10 +269,30 @@ class _PersonalFmSectionState extends State<PersonalFmSection> {
     return Padding(
       padding: const EdgeInsets.fromLTRB(18, 0, 18, 24),
       child: LayoutBuilder(
-        builder: (context, constraints) =>
-            landscape && constraints.maxWidth >= 680
-            ? _wideLayout(context, current, upcoming)
-            : _compactLayout(context, current, upcoming, constraints.maxWidth),
+        builder: (context, constraints) {
+          final wide = landscape && constraints.maxWidth >= 680;
+          if (widget.visible && upcoming.isNotEmpty) {
+            final count = wide
+                ? _wideCoverLimit - (current == null ? 0 : 1)
+                : upcoming.length;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || !widget.visible) return;
+              player.personalFmSession?.markShown([
+                for (final item in upcoming.take(count))
+                  if (item.selection?.source == PersonalFmTrackSource.candidate)
+                    item.selection!.track,
+              ]);
+            });
+          }
+          return wide
+              ? _wideLayout(context, current, upcoming)
+              : _compactLayout(
+                  context,
+                  current,
+                  upcoming,
+                  constraints.maxWidth,
+                );
+        },
       ),
     );
   }

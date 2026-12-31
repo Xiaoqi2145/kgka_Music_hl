@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:kgka_music_hl/core/api_client.dart';
 import 'package:kgka_music_hl/models/music_models.dart';
 import 'package:kgka_music_hl/models/personal_fm_models.dart';
@@ -13,6 +14,7 @@ class _FakeApi extends MusicApi {
 
   final List<Map<String, Object?>> feedbackCalls = [];
   int fetchCount = 0;
+  final batches = <PersonalFmBatch>[];
   PersonalFmBatch nextBatch = PersonalFmBatch.empty;
   PersonalFmBatch feedbackBatch = PersonalFmBatch.empty;
   Object? fetchError;
@@ -33,7 +35,7 @@ class _FakeApi extends MusicApi {
     if (waiting != null) await waiting.future;
     final error = fetchError;
     if (error != null) throw error;
-    return nextBatch;
+    return batches.isEmpty ? nextBatch : batches.removeAt(0);
   }
 
   @override
@@ -76,6 +78,181 @@ PersonalFmBatch _batch(List<String> ids) =>
     PersonalFmBatch(tracks: ids.map(_track).toList(), status: 1, errorCode: 0);
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+  group('FM 跨会话去重', () {
+    late DateTime now;
+    late _FakeApi api;
+    setUp(() {
+      now = DateTime.utc(2026, 1, 1);
+      api = _FakeApi();
+    });
+
+    Future<PersonalFmSession> open(
+      List<String> ids, {
+      String owner = 'api|u',
+    }) async {
+      api.nextBatch = _batch(ids);
+      final session = PersonalFmSession(
+        api,
+        ownerKey: owner,
+        launchId: 'l',
+        now: () => now,
+      );
+      addTearDown(session.dispose);
+      await session.start();
+      return session;
+    }
+
+    void play(PersonalFmSession session) =>
+        session.commit(session.peekNext()!, PersonalFmTrackSource.candidate);
+
+    test('同 hash、同 songid、同 mixsongid 任一命中均过滤，忽略占位 ID', () async {
+      PersonalFmTrack track(String mix, String song, String hash) =>
+          PersonalFmTrack.fromJson({
+            'mixsongid': mix,
+            'songid': song,
+            'hash': hash,
+          });
+      api.batches.add(
+        PersonalFmBatch(
+          tracks: [
+            track('1', '11', 'ABC'),
+            track('2', '12', 'abc'),
+            track('3', '11', 'C'),
+            track('1', '13', 'D'),
+            track('0', '0', 'E'),
+            track('0', '0', 'F'),
+          ],
+        ),
+      );
+      final session = await open([]);
+      expect(session.candidates.map((t) => t.song.hash), ['ABC', 'E', 'F']);
+    });
+
+    test('重建会话后过滤历史，账号和服务独立，反馈返回同资源也过滤', () async {
+      final first = await open(['1']);
+      play(first);
+      first.stop();
+      now = now.add(const Duration(days: 1));
+      final next = await open(['1', '2']);
+      expect(next.candidates.map((t) => t.song.id), ['2']);
+      play(next);
+      api.feedbackBatch = PersonalFmBatch(
+        tracks: [
+          _track('another', hash: 'h1'),
+          _track('3'),
+        ],
+      );
+      await next.reportDeparture(
+        next.current!,
+        action: PersonalFmAction.play,
+        playtimeSeconds: 1,
+        isOverplay: false,
+      );
+      expect(next.candidates.map((t) => t.song.id), ['3']);
+      for (final owner in ['api|other', 'other|u']) {
+        expect((await open(['1', '2'], owner: owner)).pendingCount, 2);
+      }
+    });
+
+    test('曝光、快切、有效播放、完播、移除按时过期，不喜欢长期排除', () async {
+      final first = await open(['1', '2', '3', '4', '5', '6', '7']);
+      first.markShown([first.candidates.first]);
+      first.commit(
+        first.candidates.elementAt(1),
+        PersonalFmTrackSource.candidate,
+      );
+      first.addListeningTime(const Duration(seconds: 29));
+      first.commit(
+        first.candidates.elementAt(1),
+        PersonalFmTrackSource.candidate,
+      );
+      first.addListeningTime(const Duration(seconds: 30));
+      first.commit(
+        first.candidates.elementAt(1),
+        PersonalFmTrackSource.candidate,
+      );
+      await first.reportDeparture(
+        first.current!,
+        action: PersonalFmAction.play,
+        playtimeSeconds: 200,
+        isOverplay: true,
+      );
+      first.removeUpcoming(
+        first.candidates.elementAt(1),
+        PersonalFmTrackSource.candidate,
+      );
+      first.commit(
+        first.candidates.elementAt(1),
+        PersonalFmTrackSource.candidate,
+      );
+      first.dislikeCurrent();
+      first.stop();
+      for (final entry in {
+        0: '7',
+        1: '17',
+        3: '127',
+        7: '12357',
+        14: '123457',
+        365: '123457',
+      }.entries) {
+        now = DateTime.utc(2026, 1, 1).add(Duration(days: entry.key));
+        final next = await open(['1', '2', '3', '4', '5', '6', '7']);
+        expect(
+          next.candidates.map((t) => t.song.id).join(),
+          entry.value,
+          reason: 'day ${entry.key}',
+        );
+      }
+    });
+
+    test('过滤后优先补新歌，最多额外两次，反馈不重发', () async {
+      play(await open(['1']));
+      final before = api.fetchCount;
+      api.batches.addAll([
+        _batch(['1']),
+        _batch(['1']),
+        _batch(['2']),
+      ]);
+      final next = await open([]);
+      expect(api.fetchCount - before, 3);
+      expect(next.peekNext()!.song.id, '2');
+      expect(api.feedbackCalls, isEmpty);
+    });
+
+    test('空池先放宽展示，再选最早播放的一首，移除和不喜欢永不降级', () async {
+      final first = await open(['1', '2', '3', '4', '5']);
+      play(first);
+      now = now.add(const Duration(hours: 1));
+      play(first);
+      play(first);
+      first.dislikeCurrent();
+      first.removeUpcoming(first.peekNext()!, PersonalFmTrackSource.candidate);
+      first.markShown(first.candidates);
+      first.stop();
+      final next = await open(['2', '1', '3', '4', '5']);
+      expect(next.candidates.map((t) => t.song.id), ['5']);
+      play(next);
+      expect((await next.ensureNextTrack())!.song.id, '1');
+      expect((await open(['3', '4'])).hasCandidates, isFalse);
+    });
+
+    test('解析失败只在当次跳过，回听不受历史过滤', () async {
+      final first = await open(['1', '2', '3']);
+      play(first);
+      play(first);
+      first.removeUpcoming(
+        first.peekNext()!,
+        PersonalFmTrackSource.candidate,
+        userInitiated: false,
+      );
+      first.commit(first.peekPrevious()!, PersonalFmTrackSource.history);
+      expect(first.current!.song.id, '1');
+      expect(first.peekNext()!.song.id, '2');
+      expect((await open(['1', '2', '3'])).peekNext()!.song.id, '3');
+    });
+  });
+
   group('PersonalFmSession 候选与历史', () {
     test('start 拉取首批并按顺序取歌', () async {
       final api = _FakeApi()..nextBatch = _batch(['1', '2', '3']);

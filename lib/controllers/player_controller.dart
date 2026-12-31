@@ -4378,18 +4378,15 @@ class PlayerController extends ChangeNotifier {
   bool appendPersonalFmSong(Song song) =>
       isPersonalFmActive && _insertPersonalFmSong(song, next: false);
 
-  bool _hasFmInsert(PersonalFmTrack track) =>
-      _fmInserts.any((insert) => insert.dedupeKey == track.dedupeKey);
+  bool _hasFmInsert(PersonalFmTrack track) => _fmInserts.any(track.matches);
 
   bool _insertPersonalFmSong(Song song, {required bool next}) {
     final track = PersonalFmTrack(song: song, isRecommendation: false);
-    if (track.dedupeKey == _fmCurrent?.dedupeKey ||
+    if (track.matches(_fmCurrent!) ||
         _songKey(song) == _songKey(_fmCurrent!.song)) {
       return false;
     }
-    final index = _fmInserts.indexWhere(
-      (insert) => insert.dedupeKey == track.dedupeKey,
-    );
+    final index = _fmInserts.indexWhere(track.matches);
     if (index < 0 && _fmInserts.length >= maxPersonalFmInserts) return false;
     final entry = index < 0 ? track : _fmInserts.removeAt(index);
     _fmInserts.insert(next ? 0 : _fmInserts.length, entry);
@@ -4618,6 +4615,7 @@ class PlayerController extends ChangeNotifier {
     );
     if (verified <= Duration.zero) return;
 
+    if (isPersonalFmActive) _fmSession?.addListeningTime(verified);
     unawaited(_statsService.addListenTime(verified));
     if (_listeningCanReport && addListeningTimeEnabled) {
       cloudPlaybackSync?.enqueueGradeTime(verified);
@@ -4702,7 +4700,11 @@ class PlayerController extends ChangeNotifier {
           target.source != PersonalFmTrackSource.candidate) {
         break;
       }
-      session.removeUpcoming(target.track, target.source!);
+      session.removeUpcoming(
+        target.track,
+        target.source!,
+        userInitiated: false,
+      );
       fm = _peekFmNext();
     }
     if (_playRequestGeneration != request || !identical(_fmSession, session)) {
