@@ -59,14 +59,14 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   static _HomeData? _cachedData;
   static String? _cachedDataOwner;
 
   Future<_HomeData>? _future;
   late int _observedCacheClearGeneration;
   late String _activeCacheOwner;
-  var _cacheRestorePending = false;
+  int _loadRevision = 0;
   var _sectionIndex = 0;
 
   String get _currentCacheOwner =>
@@ -83,19 +83,14 @@ class _HomePageState extends State<HomePage> {
     _observedCacheClearGeneration = widget.cache.clearGeneration;
     _activeCacheOwner = _currentCacheOwner;
     widget.cache.addListener(_handleCacheChange);
-    final cached = _cachedDataOwner == _activeCacheOwner ? _cachedData : null;
-    if (cached != null) {
-      _future = Future.value(cached);
-      _silentRefresh();
-    } else {
-      _cacheRestorePending = true;
-      _tryRestoreFromCache(owner: _activeCacheOwner);
-    }
+    WidgetsBinding.instance.addObserver(this);
+    _future = _load();
     widget.auth.addListener(_handleAuthChanged);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.auth.removeListener(_handleAuthChanged);
     widget.cache.removeListener(_handleCacheChange);
     super.dispose();
@@ -108,111 +103,108 @@ class _HomePageState extends State<HomePage> {
     _cachedData = null;
     _cachedDataOwner = null;
     if (!mounted) return;
-    setState(() => _future = null);
+    setState(() => _future = _load());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      setState(() => _future = _load());
+    }
   }
 
   void _handleAuthChanged() {
-    if (widget.auth.isRestoring) return;
-    final owner = _currentCacheOwner;
-    if (owner != _activeCacheOwner) {
-      _activeCacheOwner = owner;
-      _future = null;
-      if (_cachedDataOwner != owner) _cachedData = null;
-      _cacheRestorePending = true;
-      _tryRestoreFromCache(owner: owner);
+    if (widget.auth.isRestoring || _activeCacheOwner == _currentCacheOwner) {
       return;
     }
-    if (!widget.auth.isLoggedIn || _cacheRestorePending) return;
-    if (_future == null) {
-      setState(() => _future = _load());
-    }
+    _activeCacheOwner = _currentCacheOwner;
+    setState(() => _future = _load());
   }
 
-  /// 后台静默刷新首页数据，统一通过 CacheService 的 SWR 语义执行。
-  Future<void> _silentRefresh() async {
-    try {
-      await _loadHomeSWR(updateUi: true);
-    } catch (_) {
-      // 静默刷新失败，保持缓存数据不变。
-    }
-  }
-
-  Future<_HomeData> _load() => _loadHomeSWR(forceRefresh: true);
-
-  Future<_HomeData> _loadHomeSWR({
-    bool forceRefresh = false,
-    bool updateUi = false,
-  }) async {
+  Future<_HomeData> _load({bool force = false}) async {
     final owner = _activeCacheOwner;
-    final completion = Completer<_HomeData>();
-    await widget.cache.swr<_HomeData>(
-      key: _cacheKeyForOwner(owner),
-      ttl: AppConfig.homeCacheTtl,
-      fetch: () async {
-        final results = await Future.wait([
-          widget.api.dailyRecommend(),
-          widget.api.recommendedPlaylists(),
-        ]);
-        if (owner != _currentCacheOwner) {
-          throw StateError('Homepage cache owner changed during refresh');
-        }
-        return _HomeData(
-          daily: results[0] as DailyRecommend,
-          playlists: results[1] as List<PlaylistSummary>,
-        );
-      },
-      decode: _homeDataFromCache,
-      encode: (data) => {
-        'daily': data.daily.toCache(),
-        'playlists': data.playlists.map((p) => p.toCache()).toList(),
-      },
-      onData: (data) {
-        if (owner != _currentCacheOwner) {
-          if (!completion.isCompleted) {
-            completion.completeError(
-              StateError('Homepage cache owner changed during refresh'),
-            );
-          }
-          return;
-        }
-        _cachedData = data;
-        _cachedDataOwner = owner;
-        if (!completion.isCompleted) completion.complete(data);
-        if (updateUi && mounted) {
-          setState(() => _future = Future.value(data));
-        }
-      },
-      onError: (error) {
-        if (!completion.isCompleted) completion.completeError(error);
-      },
-      forceRefresh: forceRefresh,
-    );
-    return completion.future;
-  }
+    final revision = ++_loadRevision;
+    bool current() =>
+        mounted && revision == _loadRevision && owner == _currentCacheOwner;
+    final cache = widget.cache;
+    final auth = widget.auth;
+    final api = widget.api;
+    final base = _cacheKeyForOwner(owner);
+    final dailyKey = '${base}_daily';
+    final playlistsKey = '${base}_playlists';
+    DailyRecommend? daily;
+    List<PlaylistSummary>? playlists;
+    Object? failure;
 
-  Future<void> _tryRestoreFromCache({required String owner}) async {
-    CacheResult<Map<String, dynamic>>? cached;
-    try {
-      cached = await widget.cache.read<Map<String, dynamic>>(
-        _cacheKeyForOwner(owner),
-        decode: (json) => json,
-        ttl: AppConfig.homeCacheTtl,
-      );
-    } catch (_) {
-      cached = null;
-    }
-    if (owner != _activeCacheOwner || !mounted) return;
-    _cacheRestorePending = false;
-    if (_future != null) return;
-    if (cached != null) {
-      final data = _homeDataFromCache(cached.data);
+    void show() {
+      if (!current() || daily == null || playlists == null) return;
+      final data = _HomeData(daily: daily!, playlists: playlists!);
       _cachedData = data;
       _cachedDataOwner = owner;
       setState(() => _future = Future.value(data));
-      _silentRefresh();
-    } else {
-      setState(() => _future = _load());
     }
+
+    final old = _cachedDataOwner == owner ? _cachedData : null;
+    daily = old?.daily;
+    playlists = old?.playlists;
+    // Retain the old combined payload as an offline fallback during migration.
+    if (daily == null || playlists == null) {
+      final legacy = await cache.read<_HomeData>(
+        base,
+        decode: _homeDataFromCache,
+      );
+      daily ??= legacy?.data.daily;
+      playlists ??= legacy?.data.playlists;
+      show();
+    }
+    if (!current()) throw StateError('首页请求已失效');
+    Future<T> owned<T>(Future<T> Function() fetch) async {
+      final value = await fetch();
+      final id = auth.session?.userId;
+      if (owner != (id == null || id.isEmpty ? 'anonymous' : id)) {
+        throw StateError('首页账号已更改');
+      }
+      return value;
+    }
+
+    await Future.wait([
+      cache.swr<DailyRecommend>(
+        key: dailyKey,
+        ttl: const Duration(days: 1),
+        freshSince: AppConfig.recommendationDayStart(DateTime.now()),
+        forceRefresh: force,
+        fetch: () => owned(api.dailyRecommend),
+        decode: DailyRecommend.fromCache,
+        encode: (value) => value.toCache(),
+        onData: (value) {
+          daily = value;
+          show();
+        },
+        onError: (error) => failure = error,
+      ),
+      cache.swr<List<PlaylistSummary>>(
+        key: playlistsKey,
+        ttl: AppConfig.homeCacheTtl,
+        forceRefresh: force,
+        fetch: () => owned(api.recommendedPlaylists),
+        decode: (json) => (json['playlists'] as List)
+            .whereType<Map<String, dynamic>>()
+            .map(PlaylistSummary.fromCache)
+            .toList(),
+        encode: (value) => {
+          'playlists': value.map((p) => p.toCache()).toList(),
+        },
+        onData: (value) {
+          playlists = value;
+          show();
+        },
+        onError: (error) => failure = error,
+      ),
+    ]);
+    if (daily == null || playlists == null) {
+      throw failure ?? StateError('暂无推荐数据');
+    }
+    return _HomeData(daily: daily!, playlists: playlists!);
   }
 
   _HomeData _homeDataFromCache(Map<String, dynamic> json) {
@@ -226,7 +218,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _refresh() async {
-    final future = _load();
+    final future = _load(force: true);
     setState(() {
       _future = future;
     });
@@ -269,9 +261,12 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<_HomeData>(
+      key: ValueKey(_activeCacheOwner),
       future: _future,
       builder: (context, snapshot) {
-        final data = snapshot.data ?? _cachedData;
+        final data =
+            snapshot.data ??
+            (_cachedDataOwner == _activeCacheOwner ? _cachedData : null);
         return RefreshIndicator(
           onRefresh: _refresh,
           child: CustomScrollView(
