@@ -7,10 +7,13 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/app_config.dart';
+import 'network_status.dart';
 
 /// 缓存读取结果。
 class CacheResult<T> {
-  const CacheResult({required this.data, required this.isStale});
+  const CacheResult({required this.data, required this.isStale, this.savedAt});
+
+  final DateTime? savedAt;
 
   final T data;
 
@@ -20,7 +23,7 @@ class CacheResult<T> {
 
 /// 统一数据缓存服务。
 ///
-/// 缓存载体为 SharedPreferences + JSON（决策1）。每条缓存存储为：
+/// 每条磁盘缓存保存一个带时间戳的 JSON 对象。
 /// `{ "savedAt": <毫秒时间戳>, "payload": <任意 JSON> }`
 ///
 /// 核心方法 [swr] 封装 stale-while-revalidate 模式：先返回缓存立即显示，
@@ -29,14 +32,70 @@ class CacheResult<T> {
 class CacheService extends ChangeNotifier {
   CacheService({
     Directory? directory,
+    this.networkStatus,
+    DateTime Function()? now,
     int maxCacheBytes = AppConfig.maxDataCacheBytes,
-  }) : _directoryOverride = directory,
+  }) : _now = now ?? DateTime.now,
+       _directoryOverride = directory,
        _maxCacheBytes = maxCacheBytes;
 
   static const _savedAtKey = 'savedAt';
   static const _payloadKey = 'payload';
   static const _cacheDirectoryName = AppConfig.cacheDirName;
   static const _legacyCacheDirectoryName = 'data_cache';
+
+  final DateTime Function() _now;
+  final Future<NetworkStatus> Function()? networkStatus;
+  final _refreshes = <String, Future<dynamic>>{};
+  final _retryAfter = <String, DateTime>{};
+
+  Future<bool> get offline async =>
+      await networkStatus?.call() == NetworkStatus.offline;
+
+  /// Only the owner of a refresh may publish its result. Removing a key
+  /// detaches pending work, so a late response cannot undo an edit.
+  Future<T> revalidate<T>(
+    String key,
+    Future<T> Function() fetch, {
+    bool force = false,
+    Future<void> Function(T value)? publish,
+  }) async {
+    final pending = _refreshes[key];
+    if (pending != null) return await pending as T;
+    final now = _now();
+    _retryAfter.removeWhere((_, until) => !now.isBefore(until));
+    if (!force && _retryAfter.containsKey(key)) {
+      throw StateError('刷新失败，请稍后重试');
+    }
+    late final Future<T> job;
+    bool current() => identical(_refreshes[key], job);
+    job = Future<T>.microtask(() async {
+      if (await offline) throw const SocketException('当前无网络');
+      if (!current()) throw StateError('缓存已失效');
+      try {
+        final value = await fetch();
+        if (!current()) throw StateError('缓存已失效');
+        _retryAfter.remove(key);
+        try {
+          await publish?.call(value);
+        } catch (error) {
+          // A failed disk write must not hide a successful network response.
+          debugPrint('[KA Music][cache] write failed: $error');
+        }
+        if (!current()) throw StateError('缓存已失效');
+        return value;
+      } catch (_) {
+        if (current()) _retryAfter[key] = _now().add(AppConfig.cacheRetryDelay);
+        rethrow;
+      }
+    });
+    _refreshes[key] = job;
+    try {
+      return await job;
+    } finally {
+      if (current()) _refreshes.remove(key);
+    }
+  }
 
   final Directory? _directoryOverride;
   final int _maxCacheBytes;
@@ -138,10 +197,17 @@ class CacheService extends ChangeNotifier {
       final isStale =
           ttl != null &&
           (savedAt is! num ||
-              DateTime.now().millisecondsSinceEpoch - savedAt.toInt() >
+              _now().millisecondsSinceEpoch < savedAt.toInt() ||
+              _now().millisecondsSinceEpoch - savedAt.toInt() >=
                   ttl.inMilliseconds);
       unawaited(file.setLastModified(DateTime.now()).catchError((_) {}));
-      return CacheResult<T>(data: decode(payload), isStale: isStale);
+      return CacheResult<T>(
+        data: decode(payload),
+        isStale: isStale,
+        savedAt: savedAt is num
+            ? DateTime.fromMillisecondsSinceEpoch(savedAt.toInt())
+            : null,
+      );
     } catch (_) {
       // Remove unreadable entries so every subsequent read does not repeat failure.
       await _deleteIfExists(file);
@@ -151,11 +217,18 @@ class CacheService extends ChangeNotifier {
 
   /// 写入缓存（记录 savedAt = 当前时间）。
   Future<void> write(String key, Map<String, dynamic> payload) async {
+    final refresh = _refreshes[key];
+    final generation = _clearGeneration;
     final wrapper = await compute(_encodeJson, {
-      _savedAtKey: DateTime.now().millisecondsSinceEpoch,
+      _savedAtKey: _now().millisecondsSinceEpoch,
       _payloadKey: payload,
     });
-    await _writeRaw(await _cacheFile(key), wrapper);
+    final file = await _cacheFile(key);
+    if (generation != _clearGeneration ||
+        (refresh != null && !identical(refresh, _refreshes[key]))) {
+      return;
+    }
+    await _writeRaw(file, wrapper);
     await _maybePrune();
   }
 
@@ -237,6 +310,8 @@ class CacheService extends ChangeNotifier {
 
   /// 移除单条缓存。
   Future<void> remove(String key) async {
+    _refreshes.remove(key);
+    _retryAfter.remove(key);
     final file = await _cacheFile(key);
     final pending = _writes[file.path];
     if (pending != null) await pending;
@@ -250,6 +325,8 @@ class CacheService extends ChangeNotifier {
 
   /// 登出清理：清除用户相关缓存，保留匿名可访问内容（首页 cache_home）。
   Future<void> clearUserCache(String? userId) async {
+    _refreshes.clear();
+    _retryAfter.clear();
     final prefs = await SharedPreferences.getInstance();
     final keys = prefs.getKeys().toList();
     for (final key in keys) {
@@ -324,6 +401,8 @@ class CacheService extends ChangeNotifier {
 
   /// 清除所有数据缓存（保留用户歌单索引等必要数据）。
   Future<void> clearAllCache() async {
+    _refreshes.clear();
+    _retryAfter.clear();
     await Future.wait(_writes.values.toList());
     final directories = <Directory>[await _cacheDirectory()];
     if (_directoryOverride == null) {
@@ -348,7 +427,7 @@ class CacheService extends ChangeNotifier {
   ///
   /// 流程：
   /// 1. 读取缓存 → 若命中，立即 [onData](cached)（首屏优先显示，无感）。
-  /// 2. 后台执行 [fetch]：
+  /// 2. 未过期直接返回，否则后台执行 [fetch]：
   ///    - 成功 → [write] 缓存 → [onData](fresh)（静默刷新界面）。
   ///    - 失败 → 若缓存存在（哪怕过期）则保持不报错（降级）；
   ///      若完全无缓存则调用 [onError]。
@@ -363,23 +442,24 @@ class CacheService extends ChangeNotifier {
     required void Function(T data) onData,
     void Function(Object error)? onError,
     bool forceRefresh = false,
+    DateTime? freshSince,
   }) async {
-    // 1. 先读缓存（非强制刷新时立即返回显示）
-    CacheResult<T>? cached;
-    if (!forceRefresh) {
-      cached = await read<T>(key, decode: decode, ttl: ttl);
-      if (cached != null) {
-        onData(cached.data);
+    final cached = await read<T>(key, decode: decode, ttl: ttl);
+    if (!forceRefresh && cached != null) {
+      onData(cached.data);
+      if (!cached.isStale &&
+          (freshSince == null ||
+              cached.savedAt?.isBefore(freshSince) == false)) {
+        return;
       }
-    } else {
-      // 强制刷新也先读缓存作为降级兜底，但不立即显示
-      cached = await read<T>(key, decode: decode, ttl: ttl);
     }
-
-    // 2. 后台静默刷新
     try {
-      final fresh = await fetch();
-      await write(key, encode(fresh));
+      final fresh = await revalidate<T>(
+        key,
+        fetch,
+        force: forceRefresh,
+        publish: (value) => write(key, encode(value)),
+      );
       onData(fresh);
     } catch (error) {
       if (cached != null) {

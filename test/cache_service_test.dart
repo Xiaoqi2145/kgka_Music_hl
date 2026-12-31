@@ -1,8 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kgka_music_hl/services/cache_service.dart';
+import 'package:kgka_music_hl/config/app_config.dart';
+import 'package:kgka_music_hl/services/network_status.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -32,6 +35,139 @@ void main() {
 
     expect(result?.data['value'], 7);
     expect(result?.isStale, isTrue);
+  });
+
+  group('refresh policy', () {
+    late DateTime now;
+    late NetworkStatus network;
+    late List<int> shown;
+    late int calls;
+    late bool fail;
+    setUp(() async {
+      now = DateTime.utc(2026, 4, 1, 15, 59);
+      network = NetworkStatus.online;
+      shown = [];
+      calls = 0;
+      fail = false;
+      cache = CacheService(
+        directory: directory,
+        now: () => now,
+        networkStatus: () async => network,
+      );
+      await cache.write('sample', {'value': 7});
+    });
+    Future<void> load({bool force = false, bool daily = false}) =>
+        cache.swr<int>(
+          key: 'sample',
+          ttl: AppConfig.homeCacheTtl,
+          forceRefresh: force,
+          freshSince: daily ? AppConfig.recommendationDayStart(now) : null,
+          decode: (json) => json['value'] as int,
+          encode: (value) => {'value': value},
+          fetch: () async {
+            calls++;
+            if (fail) throw StateError('unavailable');
+            return 8;
+          },
+          onData: shown.add,
+          onError: (error) => throw error,
+        );
+
+    test(
+      'fresh data skips requests, expiry revalidates, manual reload bypasses TTL',
+      () async {
+        await load();
+        expect(calls, 0);
+        now = now.add(AppConfig.homeCacheTtl);
+        await load();
+        expect(shown, [7, 7, 8]);
+        expect(calls, 1);
+        await load(force: true);
+        expect(calls, 2);
+        expect(shown, [7, 7, 8, 8]);
+      },
+    );
+    test('daily recommendations change at Beijing midnight', () async {
+      await load(daily: true);
+      now = now.add(const Duration(minutes: 1));
+      await load(daily: true);
+      await load(daily: true);
+      expect(calls, 1);
+      expect(shown, [7, 7, 8, 8]);
+    });
+    test(
+      'offline reads never fetch, reconnect is not subject to cooldown',
+      () async {
+        network = NetworkStatus.offline;
+        now = now.add(const Duration(days: 1));
+        await load();
+        await load(force: true);
+        expect(calls, 0);
+        network = NetworkStatus.online;
+        await load();
+        expect(shown, [7, 7, 7, 8]);
+      },
+    );
+    test(
+      'automatic failures cool down, forced retries bypass cooldown',
+      () async {
+        now = now.add(const Duration(days: 1));
+        fail = true;
+        await load();
+        await load();
+        expect(calls, 1);
+        now = now.add(const Duration(seconds: 60));
+        await load();
+        expect(calls, 2);
+        fail = false;
+        await load(force: true);
+        expect(calls, 3);
+        expect(shown, [7, 7, 7, 8]);
+      },
+    );
+    test(
+      'concurrent requests publish once and invalidation blocks late writes',
+      () async {
+        final gate = Completer<int>();
+        final started = Completer<void>();
+        var writes = 0;
+        Future<int> read() => cache.revalidate(
+          'sample',
+          () {
+            calls++;
+            started.complete();
+            return gate.future;
+          },
+          publish: (value) async {
+            writes++;
+          },
+        );
+        final first = read();
+        final second = read();
+        await started.future;
+        expect(calls, 1);
+        gate.complete(8);
+        expect(await Future.wait([first, second]), [8, 8]);
+        expect(writes, 1);
+        final old = Completer<int>();
+        final active = Completer<void>();
+        final pending = cache.revalidate(
+          'sample',
+          () {
+            active.complete();
+            return old.future;
+          },
+          publish: (value) async {
+            writes++;
+          },
+        );
+        await active.future;
+        await cache.remove('sample');
+        old.complete(9);
+        await expectLater(pending, throwsStateError);
+        expect(writes, 1);
+      },
+    );
   });
 
   test('serializes concurrent writes to the same key', () async {

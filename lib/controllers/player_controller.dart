@@ -2733,7 +2733,7 @@ class PlayerController extends ChangeNotifier {
       final cached = await cache.read<Map<String, dynamic>>(
         _playbackSessionCacheKey,
         decode: (json) => json,
-        ttl: const Duration(days: 3650),
+        ttl: null,
       );
       final payload = cached?.data;
       if (payload == null) return;

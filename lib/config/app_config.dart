@@ -37,9 +37,23 @@ class AppConfig {
   static const maxDataCacheBytes = 256 * 1024 * 1024; // 256MB
 
   /// 数据缓存 TTL（分级）
-  static const homeCacheTtl = Duration(minutes: 30); // 首页推荐
+  static const homeCacheTtl = Duration(minutes: 30);
+  static const userProfileTtl = Duration(hours: 6);
+  static const userPlaylistsTtl = Duration(minutes: 15);
+  static const likedSongsTtl = Duration(minutes: 5);
   static const playlistDetailTtl = Duration(hours: 24); // 歌单/专辑详情
-  static const userProfileTtl = Duration(hours: 24); // 用户信息+歌单列表
+  static const createdPlaylistTtl = Duration(minutes: 15);
+  static const collectedPlaylistTtl = Duration(hours: 1);
+  static const publicPlaylistTtl = Duration(hours: 2);
+  static const albumTtl = Duration(days: 7);
+  static const cacheRetryDelay = Duration(minutes: 1);
+
+  // The daily endpoint exposes a creation date but no reset timestamp.
+  static DateTime recommendationDayStart(DateTime now) {
+    const offset = Duration(hours: 8);
+    final local = now.toUtc().add(offset);
+    return DateTime.utc(local.year, local.month, local.day).subtract(offset);
+  }
 
   /// 播放缓存大小上限（超过则按 LRU 清理），下载不设上限（用户主动管理）
   static const defaultPlayCacheMaxBytes = 300 * 1024 * 1024; // 300MB
